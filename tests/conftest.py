@@ -1,0 +1,86 @@
+"""Shared fixtures. Tests need a throwaway PostgreSQL: see scripts/run_tests.sh."""
+
+from __future__ import annotations
+
+import itertools
+import os
+
+import psycopg
+import pytest
+from fastapi.testclient import TestClient
+from psycopg.rows import dict_row
+
+from app import accounts, ledger
+from app.config import Settings
+from app.db import Database, apply_schema
+from app.main import create_app
+
+API_KEY = "test-api-key-not-a-secret"
+
+
+@pytest.fixture(scope="session")
+def database_url() -> str:
+    url = os.environ.get("CHB_TEST_DATABASE_URL")
+    if not url:
+        pytest.fail("CHB_TEST_DATABASE_URL is not set; run: bash scripts/run_tests.sh")
+    return url
+
+
+@pytest.fixture
+def clean_db(database_url: str) -> str:
+    """A fresh schema for every test (DROP SCHEMA is allowed; row deletes are not)."""
+    with psycopg.connect(database_url, autocommit=True) as conn:
+        conn.execute("DROP SCHEMA IF EXISTS public CASCADE")
+        conn.execute("CREATE SCHEMA public")
+    apply_schema(database_url)
+    with psycopg.connect(database_url, autocommit=True, row_factory=dict_row) as conn:
+        with conn.transaction():
+            accounts.ensure_internal_accounts(conn)
+    return database_url
+
+
+@pytest.fixture
+def db(clean_db: str):
+    database = Database(clean_db, pool_size=40)
+    yield database
+    database.close()
+
+
+@pytest.fixture
+def settings(clean_db: str) -> Settings:
+    return Settings(database_url=clean_db, api_key=API_KEY, log_level="WARNING")
+
+
+@pytest.fixture
+def client(settings: Settings):
+    with TestClient(create_app(settings), headers={"X-API-Key": API_KEY}) as test_client:
+        yield test_client
+
+
+@pytest.fixture
+def make_account(db: Database):
+    """Factory: make_account(cents) creates a synthetic customer account with that balance."""
+    numbers = itertools.count(1)
+
+    def _make(opening_cents: int = 0) -> str:
+        number = next(numbers)
+        customer_id, account_id = f"cus_test{number}", f"acc_test{number}"
+        with db.primary.connection() as conn, conn.transaction():
+            accounts.create_customer(conn, customer_id, f"Test Customer {number}",
+                                     f"{customer_id}@example.invalid")
+            accounts.open_account(conn, account_id, "Test checking", customer_id)
+            if opening_cents:
+                ledger.deposit(conn, account_id, opening_cents)
+        return account_id
+
+    return _make
+
+
+def available(db: Database, account_id: str) -> int:
+    with db.primary.connection() as conn:
+        return ledger.balance(conn, account_id).available_cents
+
+
+def transfer_body(from_id: str, to_id: str, cents: int, description: str = "") -> dict:
+    return {"from_account_id": from_id, "to_account_id": to_id,
+            "amount_cents": cents, "description": description}

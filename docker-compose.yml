@@ -1,0 +1,48 @@
+# Checkpoint V1: one application, one database.
+# Usage: cp .env.example .env  (edit it), then: docker compose up --build
+name: cedar-harbor-bank
+
+x-database-url: &database-url postgresql://bank:${CHB_DB_PASSWORD:?set CHB_DB_PASSWORD in .env}@db:5432/cedar_harbor
+
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: cedar_harbor
+      POSTGRES_USER: bank
+      POSTGRES_PASSWORD: ${CHB_DB_PASSWORD:?set CHB_DB_PASSWORD in .env}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bank -d cedar_harbor"]
+      interval: 2s
+      retries: 30
+
+  # One-off job: apply the schema and load synthetic customers, then exit.
+  migrate:
+    build: .
+    command: ["sh", "-c", "python -m app.cli migrate && python -m app.cli seed --customers ${CHB_SEED_CUSTOMERS:-1000}"]
+    environment:
+      CHB_DATABASE_URL: *database-url
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  app:
+    build: .
+    environment:
+      CHB_DATABASE_URL: *database-url
+      CHB_API_KEY: ${CHB_API_KEY:?set CHB_API_KEY in .env}
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 5s
+      retries: 10
+
+volumes:
+  db-data:
