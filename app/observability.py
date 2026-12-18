@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse
 from app.db import PoolTimeout
 
 REQUEST_ID_HEADER = "X-Request-ID"
+SERVED_BY_HEADER = "X-Served-By"
 _VALID_REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 request_id_var: ContextVar[str] = ContextVar("request_id", default="-")
 
@@ -30,11 +31,16 @@ logger = logging.getLogger("cedar_harbor")
 class JsonFormatter(logging.Formatter):
     """One JSON object per line, ready for a log pipeline."""
 
+    def __init__(self, instance: str = "-") -> None:
+        super().__init__()
+        self.instance = instance
+
     def format(self, record: logging.LogRecord) -> str:
         payload = {
             "ts": datetime.fromtimestamp(record.created, timezone.utc).isoformat(),
             "level": record.levelname,
             "logger": record.name,
+            "instance": self.instance,
             "msg": record.getMessage(),
             "request_id": request_id_var.get(),
             **getattr(record, "fields", {}),
@@ -44,9 +50,9 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, default=str)
 
 
-def configure_logging(level: str) -> None:
+def configure_logging(level: str, instance: str = "-") -> None:
     handler = logging.StreamHandler(sys.stdout)
-    handler.setFormatter(JsonFormatter())
+    handler.setFormatter(JsonFormatter(instance))
     logger.handlers[:] = [handler]
     logger.setLevel(level)
     logger.propagate = False
@@ -59,6 +65,7 @@ def log_event(message: str, level: int = logging.INFO, **fields: object) -> None
 
 def install_request_context(app: FastAPI) -> None:
     """Add request ids, one access log line per request, and safe 5xx answers."""
+    instance = app.state.settings.instance_name
 
     @app.middleware("http")
     async def request_context(request: Request, call_next):
@@ -72,6 +79,7 @@ def install_request_context(app: FastAPI) -> None:
         finally:
             request_id_var.reset(token)
         response.headers[REQUEST_ID_HEADER] = request_id
+        response.headers[SERVED_BY_HEADER] = instance
         duration_ms = round((time.perf_counter() - started) * 1000, 2)
         logger.info("request", extra={"fields": {
             "method": request.method, "path": request.url.path,

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+import socket
+from dataclasses import dataclass, field
 
 MIN_API_KEY_LENGTH = 16
 
@@ -16,9 +17,13 @@ class ConfigError(RuntimeError):
 class Settings:
     database_url: str
     api_key: str
+    # Optional streaming replica. Only reads that tolerate staleness go there (ADR 0005).
+    replica_database_url: str | None = None
     client_id: str = "demo-client"
     db_pool_size: int = 10
     log_level: str = "INFO"
+    # Shown in logs and the X-Served-By header, so you can watch the load balancer.
+    instance_name: str = field(default_factory=socket.gethostname)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -26,9 +31,11 @@ class Settings:
         return cls(
             database_url=_required("CHB_DATABASE_URL"),
             api_key=_api_key(),
+            replica_database_url=os.environ.get("CHB_REPLICA_DATABASE_URL", "").strip() or None,
             client_id=os.environ.get("CHB_CLIENT_ID", "demo-client"),
             db_pool_size=int(os.environ.get("CHB_DB_POOL_SIZE", "10")),
             log_level=os.environ.get("CHB_LOG_LEVEL", "INFO").upper(),
+            instance_name=os.environ.get("CHB_INSTANCE_NAME") or socket.gethostname(),
         )
 
 

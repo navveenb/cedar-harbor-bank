@@ -1,48 +1,93 @@
-# Checkpoint V1: one application, one database.
+# Checkpoint V2: two stateless app instances behind nginx, a PostgreSQL
+# primary for writes and money decisions, and a streaming read replica.
+#
 # Usage: cp .env.example .env  (edit it), then: docker compose up --build
+# The API is then on http://127.0.0.1:8080 (through the load balancer).
 name: cedar-harbor-bank
 
-x-database-url: &database-url postgresql://bank:${CHB_DB_PASSWORD:?set CHB_DB_PASSWORD in .env}@db:5432/cedar_harbor
+x-primary-url: &primary-url postgresql://bank:${CHB_DB_PASSWORD:?set CHB_DB_PASSWORD in .env}@db-primary:5432/cedar_harbor
+x-replica-url: &replica-url postgresql://bank:${CHB_DB_PASSWORD:?set CHB_DB_PASSWORD in .env}@db-replica:5432/cedar_harbor
+
+x-pg-healthcheck: &pg-healthcheck
+  test: ["CMD-SHELL", "pg_isready -U bank -d cedar_harbor"]
+  interval: 2s
+  retries: 30
+
+x-app: &app
+  build: .
+  environment:
+    CHB_DATABASE_URL: *primary-url
+    CHB_REPLICA_DATABASE_URL: *replica-url
+    CHB_API_KEY: ${CHB_API_KEY:?set CHB_API_KEY in .env}
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+    db-replica:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+    interval: 5s
+    retries: 10
 
 services:
-  db:
+  db-primary:
     image: postgres:16
     environment:
       POSTGRES_DB: cedar_harbor
       POSTGRES_USER: bank
       POSTGRES_PASSWORD: ${CHB_DB_PASSWORD:?set CHB_DB_PASSWORD in .env}
+      CHB_REPLICATION_PASSWORD: ${CHB_REPLICATION_PASSWORD:?set CHB_REPLICATION_PASSWORD in .env}
     volumes:
-      - db-data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U bank -d cedar_harbor"]
-      interval: 2s
-      retries: 30
+      - primary-data:/var/lib/postgresql/data
+      - ./deploy/postgres/primary-init.sh:/docker-entrypoint-initdb.d/10-replication.sh:ro
+    healthcheck: *pg-healthcheck
 
-  # One-off job: apply the schema and load synthetic customers, then exit.
+  db-replica:
+    image: postgres:16
+    user: postgres
+    command: ["bash", "/usr/local/bin/replica-entrypoint.sh"]
+    environment:
+      PGPASSWORD: ${CHB_REPLICATION_PASSWORD:?set CHB_REPLICATION_PASSWORD in .env}
+    volumes:
+      - replica-data:/var/lib/postgresql/data
+      - ./deploy/postgres/replica-entrypoint.sh:/usr/local/bin/replica-entrypoint.sh:ro
+    depends_on:
+      db-primary:
+        condition: service_healthy
+    healthcheck: *pg-healthcheck
+
+  # One-off job: apply the schema and load synthetic customers on the primary, then exit.
+  # Migrations run once here, not in every app instance, so replicas never race.
   migrate:
     build: .
     command: ["sh", "-c", "python -m app.cli migrate && python -m app.cli seed --customers ${CHB_SEED_CUSTOMERS:-1000}"]
     environment:
-      CHB_DATABASE_URL: *database-url
+      CHB_DATABASE_URL: *primary-url
     depends_on:
-      db:
+      db-primary:
         condition: service_healthy
     restart: "no"
 
-  app:
-    build: .
-    environment:
-      CHB_DATABASE_URL: *database-url
-      CHB_API_KEY: ${CHB_API_KEY:?set CHB_API_KEY in .env}
+  app1:
+    <<: *app
+    hostname: app1
+
+  app2:
+    <<: *app
+    hostname: app2
+
+  lb:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:8080:80"
     depends_on:
-      migrate:
-        condition: service_completed_successfully
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
-      interval: 5s
-      retries: 10
+      app1:
+        condition: service_healthy
+      app2:
+        condition: service_healthy
 
 volumes:
-  db-data:
+  primary-data:
+  replica-data:

@@ -13,7 +13,8 @@ from tests.conftest import transfer_body
 def test_health(client):
     response = client.get("/health", headers={"X-API-Key": ""})
     assert response.status_code == 200
-    assert response.json()["database"] == "ok"
+    assert response.json()["databases"] == {"primary": "ok", "replica": "not_configured"}
+    assert response.headers["X-Served-By"] == response.json()["instance"]
 
 
 def test_request_id_is_echoed_or_generated(client):

@@ -13,7 +13,7 @@ of the course, so you can see exactly what changed and why.
 | Tag | What you experience | Course part | Status |
 |---|---|---|---|
 | `v1` | One application and one database: ledger, transfers, idempotency | 10, 11 | Done |
-| `v2` | Horizontal scaling | 14 | Planned |
+| `v2` | Horizontal scaling: stateless instances, load balancer, read replica | 14 | Done |
 | `v3` | Caching and database optimisation | 15 | Planned |
 | `v4` | Asynchronous payments | 16 | Planned |
 | `v5` | Service extraction | 17 | Planned |
@@ -21,7 +21,8 @@ of the course, so you can see exactly what changed and why.
 | `v7` | Resilience and observability | 26, 31 | Planned |
 | `v8` | Production-readiness simulation | 32 | Planned |
 
-Switch with `git checkout v1` (and back with `git checkout main`).
+Switch with `git checkout v1` or `git checkout v2` (and back with `git checkout main`).
+Each tag has its own README, tests and Docker Compose file for that stage.
 
 ## What is in V1
 
@@ -46,6 +47,21 @@ Switch with `git checkout v1` (and back with `git checkout main`).
 - **Baseline security for a learning environment**: settings and secrets from environment
   variables, input validation at the edge, a demo API key in the `X-API-Key` header.
 - **Tests**, **ADRs**, a **load script** and **Docker Compose**.
+
+## What V2 adds (Part 14: scale out and scale reads)
+
+- **Stateless app instances**: nothing that matters lives in process memory, so any
+  instance can serve any request, including the retry of a request another instance
+  handled (ADR 0006). Each response names its instance in `X-Served-By`.
+- **nginx load balancer** in front of two app instances (`deploy/nginx/nginx.conf`).
+- **PostgreSQL streaming read replica** (`deploy/postgres/`), built with `pg_basebackup`.
+- **Read routing by consistency** (`app/db.py`, `app/reads.py`, ADR 0005):
+  balances and every money decision read from the **primary**; transaction history may
+  read from the **replica**, and falls back to the primary if the replica is unreachable.
+  Each read response says where it came from in `X-Read-Source`.
+- `/health` reports the instance and the state of the primary and the replica.
+- New tests: routing rules, a real replica with replication lag created on purpose, and
+  two real app processes where one dies after a $500 transfer.
 
 ## Run it locally (no Docker)
 
@@ -83,7 +99,26 @@ curl -s -H "X-API-Key: $CHB_API_KEY" "localhost:8000/accounts/acc_000001/transac
 
 Interactive API docs: http://localhost:8000/docs
 
-Stop the database when done: `bash scripts/dev_postgres.sh stop` (or `destroy` to delete it).
+### Scale out locally (V2)
+
+```bash
+bash scripts/dev_postgres.sh start-replica          # streaming replica on port 54330
+export CHB_REPLICA_DATABASE_URL="$(bash scripts/dev_postgres.sh replica-url)"
+
+CHB_INSTANCE_NAME=app1 uvicorn app.main:create_app --factory --port 8001 --no-access-log &
+CHB_INSTANCE_NAME=app2 uvicorn app.main:create_app --factory --port 8002 --no-access-log &
+
+curl -s -D - -o /dev/null -H "X-API-Key: $CHB_API_KEY" \
+  localhost:8001/accounts/acc_000001/balance | grep -i x-        # X-Read-Source: primary
+curl -s -D - -o /dev/null -H "X-API-Key: $CHB_API_KEY" \
+  localhost:8002/accounts/acc_000001/transactions | grep -i x-   # X-Read-Source: replica
+```
+
+Send a transfer to port 8001, then retry it with the same `Idempotency-Key` on port 8002:
+the second answer is a replay. Without Docker there is no nginx here; the Compose setup
+below adds it.
+
+Stop the databases when done: `bash scripts/dev_postgres.sh stop` (or `destroy` to delete them).
 
 ## Run it with Docker Compose
 
@@ -92,17 +127,35 @@ cp .env.example .env        # then edit every value
 docker compose up --build
 ```
 
-This starts PostgreSQL, runs a one-off `migrate` job (schema + synthetic customers) and
-starts the app on http://127.0.0.1:8000.
+This starts:
+
+```
+             client
+               |
+        lb (nginx, 127.0.0.1:8080)
+          /            \
+      app1              app2          stateless; any instance serves any request
+        |  \          /  |
+        |   writes, balances  ---> db-primary
+        |                              | streaming replication
+        +-- history reads --------> db-replica
+```
+
+plus a one-off `migrate` job (schema + synthetic customers on the primary). The API is on
+http://127.0.0.1:8080. Watch `X-Served-By` alternate between `app1` and `app2`.
+Try `docker compose stop app1` and keep sending requests.
+
+For the V1 setup (one app, one database, port 8000), `git checkout v1` first.
 
 ## Tests
 
 ```bash
-bash scripts/run_tests.sh          # starts a throwaway PostgreSQL in /tmp, runs pytest, stops it
+bash scripts/run_tests.sh   # starts a throwaway PostgreSQL primary + replica in /tmp, runs pytest, stops them
 ```
 
 Or point pytest at any empty PostgreSQL database you can drop schemas in:
-`CHB_TEST_DATABASE_URL=postgresql://... python3 -m pytest`.
+`CHB_TEST_DATABASE_URL=postgresql://... python3 -m pytest`. Tests that need a real replica
+read `CHB_TEST_REPLICA_URL` and are skipped without it.
 
 | File | What it proves |
 |---|---|
@@ -112,9 +165,17 @@ Or point pytest at any empty PostgreSQL database you can drop schemas in:
 | `tests/test_concurrency.py` | Simultaneous withdrawals cannot overdraw; opposite transfers do not deadlock |
 | `tests/test_transfers_api.py` | Idempotency replay and conflict, validation (integer cents only), unknown accounts, API key |
 | `tests/test_api_basics.py` | Health, request ids, balances, history pagination, JSON logs |
+| `tests/test_read_routing.py` | Balances read from the primary, history from the replica; money decisions never touch the replica; fallback when the replica is down |
+| `tests/test_replica.py` | Against a real streaming replica: history served from it; with replay paused (lag), the balance is still correct and only the history is stale |
+| `tests/test_stateless.py` | Two real app processes: one dies after a $500 transfer, the retry on the other is a replay, debited once |
 
-Exercise: remove `FOR UPDATE` from `app/accounts.py` and run
-`python3 -m pytest tests/test_concurrency.py`. Watch the account go negative.
+Exercises:
+
+- Remove `FOR UPDATE` from `app/accounts.py` and run `python3 -m pytest tests/test_concurrency.py`.
+  Watch the account go negative.
+- In `app/reads.py`, change the balance read to `Consistency.EVENTUAL` and run
+  `bash scripts/run_tests.sh tests/test_replica.py tests/test_read_routing.py`.
+  Watch a customer get an outdated balance.
 
 ## Load test
 
@@ -127,6 +188,7 @@ CHB_API_KEY=... python3 -m scripts.load --base-url http://127.0.0.1:8000 \
 
 It mixes transfers (30% by default, each with a fresh idempotency key) with balance and
 history reads, and prints requests per second and p50 / p95 / p99 latency per operation.
+With Docker Compose, use `--base-url http://127.0.0.1:8080` to go through the load balancer.
 Numbers depend entirely on your machine; compare runs, not absolute values.
 
 ## Project layout
@@ -135,19 +197,21 @@ Numbers depend entirely on your machine; compare runs, not absolute values.
 app/
   main.py           app factory (uvicorn app.main:create_app --factory)
   config.py         settings from CHB_* environment variables
-  db.py             small connection pool, schema setup
+  db.py             small connection pool, read routing (primary / replica), schema setup
   schema.sql        tables, immutability and balance triggers
   accounts.py       customers and accounts; row locking
   ledger.py         double-entry ledger: post, hold, capture, release, reverse, balances
   idempotency.py    claim a key, remember the answer
   transfers.py      the transfer use case (one database transaction)
-  reads.py          balance and history use cases
+  reads.py          balance and history use cases, each with its consistency
   api.py            HTTP routes
   schemas.py        request/response models and validation
   security.py       demo API key check
   observability.py  JSON logs, request ids, safe error answers
   errors.py         domain errors and their HTTP codes
   cli.py            migrate and seed commands
+deploy/nginx/       load balancer configuration
+deploy/postgres/    replication setup for the primary and the replica
 scripts/            dev_postgres.sh, run_tests.sh, load.py
 tests/              pytest suite
 docs/adr/           architecture decision records
@@ -171,11 +235,13 @@ checkpoint can split them along these seams (ADR 0001).
 The course's regulatory companion lists the US rules to check (for example GLBA, PCI DSS,
 FFIEC guidance, NYDFS Part 500). None of them is implemented here.
 
-## Not in V1 (by design)
+## Not built yet (by design)
 
-Caching, queues, payment rails (ACH, cards, FedNow, RTP), multiple services, AI features,
-read replicas and load balancing all arrive in later checkpoints. Holds exist in the
-ledger module and the seed data, but V1 has no HTTP endpoint for card authorisations.
+Caching and balance snapshots (V3), queues and payment rails such as ACH, cards, FedNow and
+RTP (V4), separate services (V5), AI features (V6), resilience and observability dashboards
+(V7) and the production-readiness simulation (V8) arrive in later checkpoints. Holds exist in
+the ledger module and the seed data, but there is no HTTP endpoint for card authorisations
+yet. Replica lag is not measured or used for routing yet (see ADR 0005).
 
 ## License
 

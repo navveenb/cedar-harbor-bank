@@ -1,14 +1,25 @@
-"""Database access: a tiny connection pool and schema setup.
+"""Database access: a tiny connection pool, read routing and schema setup.
 
 The pool is deliberately small and readable. A production system would use a
 battle-tested pool (for example psycopg_pool or PgBouncer) instead.
+
+Read routing (ADR 0005): every read states the consistency it needs.
+
+* STRONG   - balances and anything used for a money decision: primary only.
+* EVENTUAL - display data such as transaction history: the replica if one is
+             configured and reachable, otherwise the primary.
+
+Writes always use the primary.
 """
 
 from __future__ import annotations
 
+import enum
+import logging
 import queue
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
@@ -17,6 +28,27 @@ from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+PRIMARY, REPLICA = "primary", "replica"
+
+logger = logging.getLogger("cedar_harbor")
+
+
+class Consistency(enum.Enum):
+    STRONG = "strong"      # must reflect every committed write: primary only
+    EVENTUAL = "eventual"  # may lag by a few seconds: replica allowed
+
+
+def choose_source(consistency: Consistency, has_replica: bool) -> str:
+    """The routing rule, kept pure so it is easy to read and to test."""
+    if consistency is Consistency.EVENTUAL and has_replica:
+        return REPLICA
+    return PRIMARY
+
+
+@dataclass(frozen=True)
+class ReadConnection:
+    conn: psycopg.Connection
+    source: str  # PRIMARY or REPLICA, reported in the X-Read-Source header
 
 
 class PoolTimeout(RuntimeError):
@@ -79,26 +111,50 @@ class ConnectionPool:
 
 
 class Database:
-    """Entry point for all database access in the app."""
+    """Entry point for all database access in the app.
 
-    def __init__(self, primary_url: str, pool_size: int) -> None:
+    ``primary`` is used directly for writes. Reads go through ``read()``.
+    """
+
+    def __init__(self, primary_url: str, pool_size: int, replica_url: str | None = None) -> None:
         self.primary = ConnectionPool(primary_url, pool_size)
+        self.replica = ConnectionPool(replica_url, pool_size) if replica_url else None
 
     def close(self) -> None:
         self.primary.close()
+        if self.replica:
+            self.replica.close()
 
-    def ping(self) -> bool:
-        """Return True if the primary answers a trivial query."""
-        return _ping(self.primary)
+    @contextmanager
+    def read(self, consistency: Consistency) -> Iterator[ReadConnection]:
+        """Borrow a connection that satisfies the requested consistency."""
+        with ExitStack() as stack:
+            yield self._open_for_read(consistency, stack)
+
+    def ping(self) -> dict[str, str]:
+        """Reachability of each database: 'ok', 'unreachable' or 'not_configured'."""
+        status = {PRIMARY: _ping(self.primary)}
+        status[REPLICA] = _ping(self.replica) if self.replica else "not_configured"
+        return status
+
+    def _open_for_read(self, consistency: Consistency, stack: ExitStack) -> ReadConnection:
+        if choose_source(consistency, self.replica is not None) == REPLICA:
+            try:
+                return ReadConnection(stack.enter_context(self.replica.connection()), REPLICA)
+            except (psycopg.OperationalError, PoolTimeout) as exc:
+                # Falling back is safe: the primary is never staler than the replica.
+                logger.warning("replica unavailable; reading from primary",
+                               extra={"fields": {"error": type(exc).__name__}})
+        return ReadConnection(stack.enter_context(self.primary.connection()), PRIMARY)
 
 
-def _ping(pool: ConnectionPool) -> bool:
+def _ping(pool: ConnectionPool) -> str:
     try:
         with pool.connection() as conn:
             conn.execute("SELECT 1")
-        return True
+        return "ok"
     except (psycopg.Error, PoolTimeout):
-        return False
+        return "unreachable"
 
 
 def apply_schema(conninfo: str) -> None:

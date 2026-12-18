@@ -5,11 +5,11 @@ from __future__ import annotations
 import re
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, Path, Query, Request
+from fastapi import APIRouter, Depends, Header, Path, Query, Request, Response
 from fastapi.responses import JSONResponse
 
 from app import reads, transfers
-from app.db import Database
+from app.db import PRIMARY, Database
 from app.errors import MissingIdempotencyKey
 from app.observability import log_event
 from app.schemas import (
@@ -18,6 +18,7 @@ from app.schemas import (
 from app.security import require_api_key
 
 _VALID_IDEMPOTENCY_KEY = re.compile(r"^[\x21-\x7e]{1,255}$")  # printable ASCII, no spaces
+READ_SOURCE_HEADER = "X-Read-Source"
 
 AccountIdPath = Annotated[str, Path(pattern=ACCOUNT_ID_PATTERN)]
 ClientId = Annotated[str, Depends(require_api_key)]
@@ -32,11 +33,18 @@ def _db(request: Request) -> Database:
 
 @health_router.get("/health")
 def health(request: Request) -> JSONResponse:
-    """Liveness and database reachability. No authentication, no customer data."""
-    database_ok = _db(request).ping()
-    body = {"status": "ok" if database_ok else "degraded",
-            "database": "ok" if database_ok else "unreachable"}
-    return JSONResponse(body, status_code=200 if database_ok else 503)
+    """Liveness and database reachability. No authentication, no customer data.
+
+    503 only when the primary is down: without a replica the app still works
+    (history reads fall back to the primary), so it stays in the load balancer.
+    """
+    databases = _db(request).ping()
+    primary_ok = databases[PRIMARY] == "ok"
+    all_ok = all(state in ("ok", "not_configured") for state in databases.values())
+    body = {"status": "ok" if all_ok else "degraded",
+            "instance": request.app.state.settings.instance_name,
+            "databases": databases}
+    return JSONResponse(body, status_code=200 if primary_ok else 503)
 
 
 @api_router.post("/transfers", status_code=201, response_model=TransferResponse)
@@ -56,18 +64,23 @@ def post_transfer(
 
 
 @api_router.get("/accounts/{account_id}/balance", response_model=BalanceResponse)
-def get_balance(account_id: AccountIdPath, request: Request) -> BalanceResponse:
-    return reads.account_balance(_db(request), account_id)
+def get_balance(account_id: AccountIdPath, request: Request, response: Response) -> BalanceResponse:
+    result = reads.account_balance(_db(request), account_id)
+    response.headers[READ_SOURCE_HEADER] = result.source
+    return result.body
 
 
 @api_router.get("/accounts/{account_id}/transactions", response_model=HistoryResponse)
 def get_transactions(
     account_id: AccountIdPath,
     request: Request,
+    response: Response,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     before: Annotated[int | None, Query(ge=1, description="Entry id to page before")] = None,
 ) -> HistoryResponse:
-    return reads.account_history(_db(request), account_id, limit, before)
+    result = reads.account_history(_db(request), account_id, limit, before)
+    response.headers[READ_SOURCE_HEADER] = result.source
+    return result.body
 
 
 def _require_idempotency_key(value: str | None) -> str:

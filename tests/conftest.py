@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import os
+import time
+from contextlib import ExitStack
 
 import psycopg
 import pytest
@@ -23,6 +26,15 @@ def database_url() -> str:
     url = os.environ.get("CHB_TEST_DATABASE_URL")
     if not url:
         pytest.fail("CHB_TEST_DATABASE_URL is not set; run: bash scripts/run_tests.sh")
+    return url
+
+
+@pytest.fixture(scope="session")
+def replica_url() -> str:
+    """A streaming replica of the test database; tests that need it skip without it."""
+    url = os.environ.get("CHB_TEST_REPLICA_URL")
+    if not url:
+        pytest.skip("no streaming replica: set CHB_TEST_REPLICA_URL (scripts/run_tests.sh does)")
     return url
 
 
@@ -58,6 +70,16 @@ def client(settings: Settings):
 
 
 @pytest.fixture
+def client_for(settings: Settings):
+    """Factory: client_for(replica_database_url=...) gives a client with changed settings."""
+    with ExitStack() as stack:
+        def _make(**changes) -> TestClient:
+            app = create_app(dataclasses.replace(settings, **changes))
+            return stack.enter_context(TestClient(app, headers={"X-API-Key": API_KEY}))
+        yield _make
+
+
+@pytest.fixture
 def make_account(db: Database):
     """Factory: make_account(cents) creates a synthetic customer account with that balance."""
     numbers = itertools.count(1)
@@ -84,3 +106,17 @@ def available(db: Database, account_id: str) -> int:
 def transfer_body(from_id: str, to_id: str, cents: int, description: str = "") -> dict:
     return {"from_account_id": from_id, "to_account_id": to_id,
             "amount_cents": cents, "description": description}
+
+
+def wait_for_replica(primary_url: str, replica_url: str, timeout_s: float = 10.0) -> None:
+    """Block until the replica has replayed everything the primary has written so far."""
+    with psycopg.connect(primary_url, autocommit=True) as primary:
+        target = primary.execute("SELECT pg_current_wal_lsn()::text").fetchone()[0]
+    deadline = time.monotonic() + timeout_s
+    with psycopg.connect(replica_url, autocommit=True) as replica:
+        while not replica.execute(
+            "SELECT pg_last_wal_replay_lsn() >= %s::pg_lsn", (target,)
+        ).fetchone()[0]:
+            if time.monotonic() > deadline:
+                raise TimeoutError("replica did not catch up in time")
+            time.sleep(0.02)
