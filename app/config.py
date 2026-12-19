@@ -25,6 +25,13 @@ class Settings:
     queue_max_depth: int = 1_000
     # V5: shared secret the rail gateway signs its webhooks with (HMAC-SHA256).
     rail_webhook_secret: str | None = None
+    # V6 (Parts 19 to 23): AI, all SIMULATED. Providers to treat as down, and faults
+    # to switch on (comma-separated names; see app/ai/models.py and each use case).
+    ai_providers_down: str = ""
+    ai_faults: str = ""
+    fraud_payments_mode: str = "shadow"          # off or shadow (app/ai/fraud.py)
+    fraud_feature_max_age_s: int = 26 * 3600     # older batch features: rules decide alone
+    kyc_ai_mode: str = "assist"                  # off, shadow or assist (app/ai/kyc.py)
     client_id: str = "demo-client"
     db_pool_size: int = 10
     log_level: str = "INFO"
@@ -41,6 +48,11 @@ class Settings:
             redis_url=os.environ.get("CHB_REDIS_URL", "").strip() or None,
             queue_max_depth=int(os.environ.get("CHB_QUEUE_MAX_DEPTH", "1000")),
             rail_webhook_secret=os.environ.get("CHB_RAIL_WEBHOOK_SECRET") or None,
+            ai_providers_down=os.environ.get("CHB_AI_PROVIDERS_DOWN", ""),
+            ai_faults=os.environ.get("CHB_AI_FAULTS", ""),
+            fraud_payments_mode=_choice("CHB_FRAUD_PAYMENTS_MODE", "shadow", ("off", "shadow")),
+            fraud_feature_max_age_s=int(os.environ.get("CHB_FRAUD_FEATURE_MAX_AGE_S", "93600")),
+            kyc_ai_mode=_choice("CHB_KYC_AI_MODE", "assist", ("off", "shadow", "assist")),
             client_id=os.environ.get("CHB_CLIENT_ID", "demo-client"),
             db_pool_size=int(os.environ.get("CHB_DB_POOL_SIZE", "10")),
             log_level=os.environ.get("CHB_LOG_LEVEL", "INFO").upper(),
@@ -52,6 +64,13 @@ def _required(name: str) -> str:
     value = os.environ.get(name, "").strip()
     if not value:
         raise ConfigError(f"environment variable {name} is required")
+    return value
+
+
+def _choice(name: str, default: str, allowed: tuple[str, ...]) -> str:
+    value = os.environ.get(name, default).strip().lower()
+    if value not in allowed:
+        raise ConfigError(f"{name} must be one of {', '.join(allowed)}")
     return value
 
 

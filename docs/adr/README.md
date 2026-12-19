@@ -28,6 +28,11 @@ exist only for the decisions this code has made so far.
 | [0015](0015-what-may-and-may-never-be-cached.md) | ADR-015 | What may and may never be cached (queries first, then a shared cache for history only) | V3 | 15 |
 | [0016](0016-synchronous-or-asynchronous-payments.md) | ADR-016 | Communication: synchronous or asynchronous payments (transactional outbox, idempotent consumers, retries, dead letters) | V4 | 16 |
 | [0017](0017-splitting-services-and-versioning-apis.md) | ADR-017 | Splitting services and versioning APIs (one service, saga, circuit breaker, /v1 beside /v2) | V5 | 17 |
+| [0019](0019-ai-deployment-hosted-or-self-hosted.md) | ADR-019 | AI deployment: hosted API or self-hosted model (a mix, behind one AI gateway) | V6 | 19 |
+| [0020](0020-fraud-one-model-call-rules-decide.md) | ADR-020 | Fraud: one model call, rules decide | V6 | 20 |
+| [0021](0021-kyc-workflow-rules-and-people-decide.md) | ADR-021 | KYC: AI workflow with structured outputs, rules and people decide | V6 | 21 |
+| [0022](0022-support-assistant-rag-with-retrieval-permissions.md) | ADR-022 | Support assistant: RAG with retrieval permissions | V6 | 22 |
+| [0023](0023-disputes-fenced-agent-compliance-workflow.md) | ADR-023 | Disputes: a fenced agent; compliance summaries stay a workflow | V6 | 23 |
 | [0101](0101-pessimistic-row-locking.md) | none (repo only) | Pessimistic row locking for balance checks | V1 | 7, 11 |
 | [0102](0102-read-routing-and-replication-lag.md) | none (repo only) | Read routing: replicas for history, the primary for money decisions | V2 | 14 |
 

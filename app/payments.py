@@ -18,8 +18,10 @@ webhooks at least once.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Callable
 
 import psycopg
 
@@ -27,11 +29,16 @@ from app import accounts, idempotency, ledger, outbox
 from app.db import Database
 from app.errors import REMEMBERED_OUTCOMES, PaymentNotFound, QueueBusy
 from app.idempotency import StoredResponse
+from app.observability import log_event
 from app.rails import RailEvent
 from app.schemas import PaymentRequest
 
 SUBMITTED_TOPIC = "payment.submitted"
 RAIL_OUTCOME_TOPIC = "rail.outcome"
+
+# V6: an optional fraud screen run before the hold. In SHADOW mode (the default,
+# app/ai/fraud.py) it records a decision and never changes what happens next.
+Screen = Callable[[psycopg.Connection, PaymentRequest], object]
 
 # Status moves only forward: pending -> sent -> settled | failed. An outcome may
 # arrive before "sent" is recorded (events can arrive out of order), so
@@ -81,7 +88,8 @@ class Payment:
 
 
 def submit_payment(db: Database, client_id: str, idempotency_key: str,
-                   request: PaymentRequest, max_queue_depth: int) -> PaymentResult:
+                   request: PaymentRequest, max_queue_depth: int,
+                   screen: Screen | None = None) -> PaymentResult:
     """Accept a payment once per idempotency key: hold + payment + event, one transaction."""
     request_hash = idempotency.fingerprint({"operation": "payment", **request.model_dump()})
     with db.primary.connection() as conn:
@@ -94,6 +102,8 @@ def submit_payment(db: Database, client_id: str, idempotency_key: str,
             stored = idempotency.claim(conn, client_id, idempotency_key, request_hash)
             if stored is not None:
                 return PaymentResult(stored.status_code, stored.body, replayed=True)
+            if screen is not None:
+                _shadow_screen(conn, screen, request)
             response = _accept(conn, request)
             idempotency.remember(conn, client_id, idempotency_key, response)
     return PaymentResult(response.status_code, response.body, replayed=False)
@@ -103,6 +113,15 @@ def get_payment(db: Database, payment_id: int) -> Payment:
     """Current state, from the primary (customers act on it, like a balance)."""
     with db.primary.connection() as conn:
         return load(conn, payment_id)
+
+
+def _shadow_screen(conn: psycopg.Connection, screen: Screen, request: PaymentRequest) -> None:
+    """Shadow scoring must never affect a payment: a failure is logged, not raised."""
+    try:
+        with conn.transaction():  # savepoint: a failed screen leaves nothing behind
+            screen(conn, request)
+    except Exception as exc:  # noqa: BLE001
+        log_event("fraud shadow screen failed", logging.WARNING, error=type(exc).__name__)
 
 
 def _accept(conn: psycopg.Connection, request: PaymentRequest) -> StoredResponse:

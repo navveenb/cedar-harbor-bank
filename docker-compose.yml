@@ -1,3 +1,7 @@
+# Checkpoint V6 adds AI use cases (fraud, KYC, support, disputes) inside the app and
+# the worker, all with SIMULATED models: no AI service is called, so no new container
+# and no API key. Settings below; see README "What V6 adds".
+#
 # Checkpoint V5: two stateless app instances behind nginx, a PostgreSQL
 # primary for writes and money decisions, a streaming read replica, a
 # shared Redis cache for transaction history pages only (ADR 0015), a
@@ -27,6 +31,11 @@ x-app: &app
     CHB_REDIS_URL: redis://redis:6379/0
     CHB_API_KEY: ${CHB_API_KEY:?set CHB_API_KEY in .env}
     CHB_RAIL_WEBHOOK_SECRET: ${CHB_RAIL_WEBHOOK_SECRET:?set CHB_RAIL_WEBHOOK_SECRET in .env}
+    # V6 (simulated AI): shadow-score payments, KYC mode, outages and faults to try.
+    CHB_FRAUD_PAYMENTS_MODE: ${CHB_FRAUD_PAYMENTS_MODE:-shadow}
+    CHB_KYC_AI_MODE: ${CHB_KYC_AI_MODE:-assist}
+    CHB_AI_PROVIDERS_DOWN: ${CHB_AI_PROVIDERS_DOWN:-}
+    CHB_AI_FAULTS: ${CHB_AI_FAULTS:-}
   depends_on:
     migrate:
       condition: service_completed_successfully
@@ -77,7 +86,7 @@ services:
   # Migrations run once here, not in every app instance, so replicas never race.
   migrate:
     build: .
-    command: ["sh", "-c", "python -m app.cli migrate && python -m app.cli seed --customers ${CHB_SEED_CUSTOMERS:-1000}"]
+    command: ["sh", "-c", "python -m app.cli migrate && python -m app.cli seed --customers ${CHB_SEED_CUSTOMERS:-1000} && python -m app.cli fraud-features"]
     environment:
       CHB_DATABASE_URL: *primary-url
     depends_on:
@@ -103,6 +112,9 @@ services:
       CHB_DATABASE_URL: *primary-url
       CHB_RAIL_GATEWAY_URL: http://rail-gateway:8100
       CHB_RAIL_GATEWAY_KEY: ${CHB_RAIL_GATEWAY_KEY:?set CHB_RAIL_GATEWAY_KEY in .env}
+      # V6: the worker also runs the disputes agent (SIMULATED models).
+      CHB_AI_PROVIDERS_DOWN: ${CHB_AI_PROVIDERS_DOWN:-}
+      CHB_AI_FAULTS: ${CHB_AI_FAULTS:-}
     depends_on:
       migrate:
         condition: service_completed_successfully

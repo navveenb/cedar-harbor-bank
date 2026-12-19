@@ -1,0 +1,42 @@
+{
+  "version": "fraud-lr-v1",
+  "features": [
+    "log_amount",
+    "amount_vs_usual",
+    "debits_last_hour",
+    "log_account_age_days",
+    "new_merchant",
+    "card_not_present"
+  ],
+  "weights": [
+    1.221428,
+    0.444104,
+    1.19026,
+    -0.36018,
+    0.772619,
+    0.672673
+  ],
+  "bias": -4.012551,
+  "means": [
+    3.990384,
+    2.065817,
+    0.92,
+    6.619385,
+    0.321667,
+    0.397917
+  ],
+  "stds": [
+    0.952406,
+    3.244219,
+    1.443468,
+    1.402871,
+    0.467116,
+    0.489468
+  ],
+  "training": {
+    "data": "synthetic, seed 2026, 2400 training rows, 600 holdout rows",
+    "holdout_auc": 0.9772,
+    "intended_use": "score debit card authorisations; rules decide (ADR 0020)",
+    "not_for": "payments to other banks, credit decisions, anything about a person"
+  }
+}

@@ -56,3 +56,39 @@ def test_the_bank_reaches_the_gateway_only_through_its_client():
     users = [str(path.relative_to(ROOT)) for path in python_files(ROOT / "app")
              if any(m.startswith("services") for m in imported_modules(path))]
     assert users == []
+
+
+# ---------------------------------------------------------------- V6: AI (Parts 19 to 23)
+
+AI = ROOT / "app" / "ai"
+MONEY_MODULES = {"app.ledger", "app.payments", "app.transfers", "app.payment_saga",
+                 "app.card_authorizations", "app.accounts"}
+
+
+def test_ai_modules_cannot_move_money():
+    """Nothing in app/ai imports a module that writes ledger entries or moves money.
+    The fraud screen reads the ledger with SELECTs; the hold is placed by
+    app/card_authorizations.py after the rules approve."""
+    offenders = {str(path.relative_to(ROOT)): sorted(imported_modules(path) & MONEY_MODULES)
+                 for path in python_files(AI)}
+    assert {path: mods for path, mods in offenders.items() if mods} == {}
+
+
+def test_ai_modules_write_only_their_own_tables():
+    writes = re.compile(r"(INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(\w+)", re.I)
+    allowed = {"ai_calls", "fraud_account_features", "fraud_decisions", "kyc_applications",
+               "kyc_reviews", "support_answer_cache", "support_handoffs", "customer_messages",
+               "dispute_cases", "dispute_steps", "compliance_summaries", "outbox_events"}
+    written = {match[1].lower() for path in python_files(AI)
+               for match in writes.findall(path.read_text())} - {"set"}
+    assert written <= allowed, written - allowed
+
+
+def test_every_model_call_goes_through_the_gateway():
+    """Only the gateway runs a model; nothing outside app/ai reaches the simulated models."""
+    runners = [str(path.relative_to(ROOT)) for path in python_files(ROOT / "app")
+               if "models.run(" in path.read_text()]
+    assert runners == ["app/ai/gateway.py"]
+    outside = [str(path.relative_to(ROOT)) for path in python_files(ROOT / "app", ROOT / "services")
+               if AI not in path.parents and "app.ai.models" in imported_modules(path)]
+    assert outside == []

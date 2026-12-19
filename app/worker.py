@@ -39,6 +39,8 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from app import outbox, payment_saga, payments
+from app.ai import disputes
+from app.ai.gateway import AIGateway, build_gateway
 from app.db import Database
 from app.observability import configure_logging, log_event
 from app.rail_client import HttpRailClient
@@ -132,6 +134,12 @@ def payment_handlers(db: Database, rail) -> dict[str, Handler]:
     }
 
 
+def ai_handlers(db: Database, gateway: AIGateway) -> dict[str, Handler]:
+    """V6: the disputes agent prepares case files off the request path."""
+    return {disputes.PREPARE_TOPIC: lambda event: disputes.run_agent(db, gateway,
+                                                                    event.payload["case_id"])}
+
+
 def build_mock_rail(db: Database, conninfo: str, behaviour: RailBehaviour) -> MockRail:
     """The V4 mock rail runs inside the worker and delivers outcomes straight into
     the inbound path (in V5 the rail moves to its own service and calls a webhook)."""
@@ -156,7 +164,9 @@ def main() -> None:
         )
         rail = build_mock_rail(db, conninfo, behaviour)
         rail_name = f"in-process mock {behaviour}"
-    worker = Worker(db, payment_handlers(db, rail),
+    gateway = build_gateway(conninfo, os.environ.get("CHB_AI_PROVIDERS_DOWN", ""),
+                            os.environ.get("CHB_AI_FAULTS", ""))
+    worker = Worker(db, payment_handlers(db, rail) | ai_handlers(db, gateway),
                     worker_id=os.environ.get("CHB_WORKER_ID") or f"worker-{os.getpid()}",
                     batch_size=int(os.environ.get("CHB_WORKER_BATCH", "10")),
                     max_attempts=int(os.environ.get("CHB_WORKER_MAX_ATTEMPTS", "6")),

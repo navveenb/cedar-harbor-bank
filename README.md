@@ -17,7 +17,7 @@ of the course, so you can see exactly what changed and why.
 | `v3` | Caching and database optimisation | 15 | Done |
 | `v4` | Asynchronous payments | 16 | Done |
 | `v5` | Service extraction | 17 | Done |
-| `v6` | AI integration | 19 to 23 | Planned |
+| `v6` | AI integration (all models simulated) | 19 to 23 | Done |
 | `v7` | Resilience and observability | 26, 31 | Planned |
 | `v8` | Production-readiness simulation | 32 | Planned |
 
@@ -249,6 +249,118 @@ curl -s -D - -o /dev/null -H "X-API-Key: pick-a-long-random-string" \
 
 Stop each process with Ctrl+C.
 
+## What V6 adds (Parts 19 to 23: AI integration)
+
+> **Every model in V6 is SIMULATED.** No AI service is called and nothing is downloaded.
+> The "models" in `app/ai/` are small deterministic functions that behave like real ones
+> in the ways the course teaches: they cost money and energy per token, take time, fail
+> when a provider is down, get hard inputs wrong, and sometimes say what their sources do
+> not. Prices, energy and latency are illustrative. Documents, identities, merchants and
+> card data are synthetic. The fraud model is a real logistic regression, trained on
+> synthetic data.
+
+The rule for every use case: if a rule can decide it exactly, a rule decides. Models
+score, read, find and draft; rules and people decide. Nothing in `app/ai/` can write a
+ledger entry (`tests/test_architecture.py`).
+
+| Part | Use case | AI ladder step | Code | ADR |
+|---|---|---|---|---|
+| 19 | The AI gateway: one door for every call | platform | `app/ai/gateway.py`, `app/ai/models.py` | [0019](docs/adr/0019-ai-deployment-hosted-or-self-hosted.md) |
+| 20 | Fraud screening of card authorisations | 1: one model call | `app/ai/fraud.py`, `app/card_authorizations.py` | [0020](docs/adr/0020-fraud-one-model-call-rules-decide.md) |
+| 21 | KYC document reading | 2: workflow | `app/ai/kyc.py` | [0021](docs/adr/0021-kyc-workflow-rules-and-people-decide.md) |
+| 22 | Support assistant | 2: workflow | `app/ai/support.py`, `app/ai/support_corpus.py` | [0022](docs/adr/0022-support-assistant-rag-with-retrieval-permissions.md) |
+| 23 | Dispute case preparation | 3: agent | `app/ai/disputes.py`, `app/dispute_deadlines.py` | [0023](docs/adr/0023-disputes-fenced-agent-compliance-workflow.md) |
+| 23 | Compliance case summaries (the contrast) | 2: workflow | `app/ai/compliance.py` | 0023 |
+
+- **The AI gateway** (Part 19). A policy per use case: data classes allowed in prompts,
+  models for easy and hard work, token and cost limits per call and per day, a timeout,
+  and the no-AI path (`rules` or `person`). Card numbers and social security numbers never
+  go into any prompt. Routing sends easy work to the small self-hosted model and hard work
+  to the large hosted one; on an outage or a timeout it falls back to the next model, but
+  identity documents never reach the provider that keeps prompts. Every attempt is a row
+  in `ai_calls` (tokens, cost in micro-dollars, energy in mWh, latency, outcome, a prompt
+  hash, never the prompt). `GET /v2/ai/usage`, `python -m app.cli ai-usage`.
+- **Fraud** (Part 20). `POST /v2/card-authorizations` (Idempotency-Key required; a MOCK
+  card network). Hard rules first (over $2,500, blocked merchant, 10 debits in an hour),
+  then one score from `fraud-lr-v1` (`app/ai/fraud_model_v1.json`), then rules decide:
+  review (customer confirms in the app) from 0.40, decline from 0.80. Features come from the
+  ledger now (debits in the last hour) and from a nightly table (`fraud_account_features`,
+  `python -m app.cli fraud-features`), used only while younger than 26 hours. Model down,
+  too slow, not a number or stale features: rules decide alone. Each decision is stored in
+  `fraud_decisions` with plain-word reasons, the score and the model version; an approval
+  becomes a ledger hold. Payments to other banks (`/v1/payments`, `/v2/payments`) are
+  scored in **shadow mode** only: recorded, never acted on.
+- **KYC** (Part 21). `POST /v2/kyc/applications`, `GET /v2/kyc/applications/kyc_{id}`. The
+  reader returns five fields with confidences, checked against a schema; rules compare them
+  with the application and ask a MOCK issuer whose document number it is; a rule approves
+  only a clean match; everything else waits in `kyc_reviews` for a named person
+  (`python -m app.cli kyc-queue`, `kyc-decide`). A database CHECK refuses any decision not
+  made by `rule:...` or `person:...`. Modes `off`, `shadow`, `assist`.
+- **Support assistant** (Part 22). `POST /v2/support/questions` (demo header
+  `X-Demo-Customer-ID`). Permissions first, then hybrid search (BM25 + vectors, fused by
+  rank), reranking, a grounding threshold, an answer composed only from retrieved passages
+  with citations, a check that every sentence appears in a passage it cites, and hand-over
+  to a person (`support_handoffs`) when grounding is weak. A semantic cache
+  (`support_answer_cache`) serves public FAQ answers only.
+- **Disputes agent** (Part 23). `POST /v2/disputes` opens a case; rules set the Regulation
+  E deadlines (simplified, `app/dispute_deadlines.py`) and a database trigger keeps them;
+  the worker runs the agent from the outbox (`dispute.prepare`). Four read-only tools in
+  READ ONLY transactions, the never list in code, step and cost limits, state saved after
+  each step (resumes after a crash), every step in `dispute_steps`, every claim checked
+  against the tool result it cites. A named person decides (`python -m app.cli
+  dispute-decide`). `GET /v2/disputes/dsp_{id}`, `python -m app.cli dispute-log ID`.
+- **Compliance summaries** (Part 23 contrast). A fixed workflow: rules gather facts, one
+  model call drafts, rules check citations (`python -m app.cli compliance-summary ACCOUNT`).
+
+New settings (all optional): `CHB_AI_PROVIDERS_DOWN` (for example `hosted-a`),
+`CHB_AI_FAULTS` (`support_hallucinates`, `agent_unsupported_evidence`, `agent_rogue_tool`,
+`agent_loops`, `agent_sets_deadline`, `kyc_model_says_approve`, `kyc_malformed_output`),
+`CHB_FRAUD_PAYMENTS_MODE` (`shadow` or `off`), `CHB_FRAUD_FEATURE_MAX_AGE_S` (93600),
+`CHB_KYC_AI_MODE` (`off`, `shadow`, `assist`).
+
+What it costs (illustrative, from the demos): a fraud score about $0.000001 and 3 ms; a
+support answer about $0.00007, or $0.000001 from the cache; a dispute case file about
+$0.007 over six model calls. Beyond money: a model to retrain, validate and watch for
+drift and fairness; a review queue to staff for KYC and support hand-overs; a GPU cluster
+for the self-hosted models; the gateway on the path of every AI call.
+
+### Try it (V6)
+
+```bash
+python3 -m scripts.ai_gateway_demo          # Part 19, no database needed (under a second)
+
+bash scripts/dev_postgres.sh start
+export CHB_DATABASE_URL="$(bash scripts/dev_postgres.sh url)"
+python3 -m app.cli migrate
+
+python3 -m scripts.fraud_demo               # Part 20: six payments, model down, stale features
+python3 -m scripts.fraud_fairness           # Part 20: the fairness check (no database)
+python3 -m scripts.train_fraud_model --check  # the model file is what the code trains
+python3 -m scripts.kyc_demo                 # Part 21: wrong identity, review queue, modes
+python3 -m scripts.support_demo             # Part 22: permissions, grounding, cache
+python3 -m scripts.disputes_demo            # Part 23: the fenced agent, and the workflow contrast
+python3 -m app.cli ai-usage                 # the AI bill of all of the above
+```
+
+Each demo runs in about a second. Over HTTP:
+
+```bash
+export CHB_API_KEY="pick-a-long-random-string"
+python3 -m app.cli seed --customers 10 && python3 -m app.cli fraud-features
+uvicorn app.main:create_app --factory --port 8000 --no-access-log &
+curl -s -X POST localhost:8000/v2/card-authorizations -H "X-API-Key: $CHB_API_KEY" \
+  -H "Idempotency-Key: card-1" -H "Content-Type: application/json" \
+  -d '{"account_id":"acc_000001","merchant_id":"mrc_gadget_hub","amount":{"value_cents":140000,"currency":"USD"},"channel":"online","location":"online"}'
+curl -s -X POST localhost:8000/v2/support/questions -H "X-API-Key: $CHB_API_KEY" \
+  -H "Content-Type: application/json" -d '{"question":"Do you charge a monthly fee?"}'
+curl -s -H "X-API-Key: $CHB_API_KEY" localhost:8000/v2/ai/usage
+```
+
+Start the server with `CHB_AI_PROVIDERS_DOWN=self-hosted` to watch fraud fall back to
+rules, or `CHB_AI_FAULTS=support_hallucinates` to watch the grounding check. Disputes
+opened over HTTP are prepared by the worker (`python3 -m app.worker`). Stop background
+processes by their process ids.
+
 ## Run it locally (no Docker)
 
 Needs Python 3.11+ and PostgreSQL 14+ binaries (`initdb`, `pg_ctl`) on the machine.
@@ -330,7 +442,9 @@ This starts:
                                                  signed webhooks back to lb
 ```
 
-plus a one-off `migrate` job (schema + synthetic customers on the primary). The API is on
+plus a one-off `migrate` job (schema, synthetic customers and their fraud features on the
+primary). V6 adds no container: the AI use cases run inside the app instances and the worker
+(which also runs the disputes agent), with SIMULATED models. The API is on
 http://127.0.0.1:8080. Watch `X-Served-By` alternate between `app1` and `app2`.
 Try `docker compose stop app1` and keep sending requests.
 
@@ -373,8 +487,14 @@ read `CHB_TEST_REPLICA_URL` and are skipped without it. Tests that need Redis st
 | `tests/test_rail_client.py` | V5: each network failure mapped to "not accepted", "unknown" or "invalid"; the breaker stops calls |
 | `tests/test_circuit_breaker.py` | V5: closed, open, half-open with one trial, with a fake clock |
 | `tests/test_api_versions.py` | V5: v1 contract frozen, deprecation headers, v2 shape, one payment readable through both versions, one idempotency key across versions |
-| `tests/test_architecture.py` | V5: only the ledger module writes ledger tables; the gateway and the bank do not reach into each other |
+| `tests/test_architecture.py` | V5: only the ledger module writes ledger tables; the gateway and the bank do not reach into each other. V6: nothing in `app/ai` can move money or write outside its own tables; only the AI gateway runs a model |
 | `tests/test_services_e2e.py` | V5: the bank and the gateway as real processes over real HTTP (runs `scripts/saga_demo.py`) |
+| `tests/test_ai_gateway.py` | V6: routing by difficulty, fallback on outage and timeout (still billed), identity data never sent to a provider that keeps prompts, data classes and card or social security numbers refused, token and daily budget limits, the call log holds costs but no customer data, append-only |
+| `tests/test_fraud.py` | V6: the model file is what the training code produces; approve, review and decline with plain-word reasons; **the model is unavailable** (rules decide alone); slow model; stale features; hard rules; **an LLM never authorises a payment**; idempotent authorisations; shadow scoring of payments never affects them; the fairness check |
+| `tests/test_kyc.py` | V6: a rule approves a clean match; **AI extracts the wrong identity** and a person decides; a forged document caught by the issuer check; noisy scans to the large model; reader unavailable; schema failures (including a model that tries to approve); the database refuses decisions by anything but a rule or a person; off, shadow and assist modes |
+| `tests/test_support_assistant.py` | V6: answers with citations; **never from a document the customer may not see** (permissions before ranking); own letters only; weak grounding and invented sentences hand over to a person; the semantic cache for public FAQ questions only; card numbers never sent |
+| `tests/test_disputes_agent.py` | V6: the agent prepares and a person decides; **unsupported evidence** is caught; never-list tools refused; read-only tools even when buggy; step and cost limits; resume after a crash; deadlines from rules only; Reg E deadline rules; the worker runs cases from the outbox; compliance summaries are a fixed workflow with one model call |
+| `tests/test_ai_demos.py` | V6: every AI demo runs and shows what the course says it shows |
 
 Exercises:
 
@@ -395,6 +515,15 @@ Exercises:
 - (V5) In `app/payment_saga.py`, release the hold when `RailOutcomeUnknown` is raised.
   Run `bash scripts/run_tests.sh tests/test_payment_saga.py`: what happens to the bank's
   books when the rail had in fact paid?
+- (V6) In `app/ai/support.py`, `SupportAssistant.search`, rank `self.passages` instead of
+  `allowed`, then filter the results by permission afterwards. Run
+  `bash scripts/run_tests.sh tests/test_support_assistant.py`: which customer sees what?
+- (V6) In `app/ai/fraud.py`, `decide`, approve whenever the model is unavailable instead of
+  applying the rules-only limits. Which test fails, and what would a fraudster do during an
+  outage?
+- (V6) In `app/ai/disputes.py`, add a tool `issue_provisional_credit`. What stops it, and
+  where? Then remove `SET TRANSACTION READ ONLY` and run
+  `tests/test_disputes_agent.py::test_tools_run_read_only_even_if_one_has_a_bug`.
 
 ## Load test
 
@@ -440,12 +569,28 @@ app/
   security.py       demo API key check
   observability.py  JSON logs, request ids, safe error answers
   errors.py         domain errors and their HTTP codes
-  cli.py            migrate, seed, queue, dead-letters, replay-dead-letter, payment-log
+  cli.py            migrate, seed, queue, dead-letters, replay-dead-letter, payment-log;
+                    V6: ai-usage, fraud-features, kyc-queue, kyc-decide, dispute-log,
+                    dispute-decide, compliance-summary
+  card_authorizations.py  card authorisations: fraud screen, then a ledger hold (V6)
+  dispute_deadlines.py    Regulation E deadlines as rules (V6, simplified)
+  api_ai.py         /v2 routes for the AI use cases (V6)
+  ai/               V6, every model SIMULATED:
+    models.py       simulated models and providers: prices, energy, latency, faults
+    gateway.py      the AI gateway: policies, routing, fallback, limits, call log
+    fraud.py        features, the fraud score, rules that decide, reasons
+    fraud_training.py, fraud_model_v1.json   synthetic training data and the trained model
+    kyc.py          document reading workflow, schema, rules, review queue
+    support.py, support_corpus.py   retrieval with permissions, grounding, cache
+    disputes.py     the fenced disputes agent
+    compliance.py   compliance case summaries: a fixed workflow
 services/rail_gateway/  the extracted rail gateway service and its MOCK network (V5)
 deploy/nginx/       load balancer configuration
 deploy/postgres/    replication setup for the primary and the replica
 scripts/            dev_postgres.sh, dev_redis.sh, run_tests.sh, load.py,
-                    perf_lab.py, wrong_balance_demo.py, payments_demo.py, saga_demo.py
+                    perf_lab.py, wrong_balance_demo.py, payments_demo.py, saga_demo.py;
+                    V6: ai_gateway_demo.py, fraud_demo.py, fraud_fairness.py,
+                    train_fraud_model.py, kyc_demo.py, support_demo.py, disputes_demo.py
 tests/              pytest suite
 docs/adr/           architecture decision records, numbered like the course ADR register
                     (repo-only decisions from 0101; map in docs/adr/README.md)
@@ -467,6 +612,8 @@ gateway (ADR 0017); `tests/test_architecture.py` keeps the seams honest.
 | HTTP on localhost | TLS everywhere, WAF, bot and DoS protection, rate limits per customer and per device |
 | JSON logs to stdout | Tamper-evident audit logs, central log storage with retention rules, security monitoring and alerting |
 | Synthetic data | Data classification, encryption at rest, masking, retention and deletion under GLBA and state privacy laws; PCI DSS scope control for card data |
+| Simulated models behind an in-process AI gateway; policies as Python constants | Real providers under contract and vendor risk review; the gateway as a service with its own access control; model risk management for the fraud model; evaluations, red-teaming and monitoring for generative and agentic AI (NIST AI RMF) |
+| `X-Demo-Customer-ID` header for the support assistant; any API key holder can decide reviews through the CLI | The customer from the signed-in session; staff roles, four-eyes approval and audit for KYC and dispute decisions |
 | Unit and API tests | Plus threat modelling, code review gates, dependency and container scanning, penetration testing, change management and independent model/vendor risk reviews |
 
 The course's regulatory companion lists the US rules to check (for example GLBA, PCI DSS,
@@ -474,14 +621,20 @@ FFIEC guidance, NYDFS Part 500). None of them is implemented here.
 
 ## Not built yet (by design)
 
-AI features (V6), resilience and observability dashboards (V7) and the production-readiness
-simulation (V8) arrive in later checkpoints. Only the rail gateway is a separate service;
-open banking consent flows and a v1 sunset plan are discussed in Part 17, not built. Balance snapshots are recorded as the next step
-for balance reads (ADR 0015) and not built. Partitioning is shown in the lab only. Holds
-exist in the ledger module and the seed data, but there is no HTTP endpoint for card
-authorisations yet. Replica lag is not measured or used for routing yet (see ADR 0102).
+Resilience and observability dashboards (V7) and the production-readiness simulation (V8)
+arrive in later checkpoints. Only the rail gateway is a separate service; open banking
+consent flows and a v1 sunset plan are discussed in Part 17, not built. Balance snapshots
+are recorded as the next step for balance reads (ADR 0015) and not built. Partitioning is
+shown in the lab only. Replica lag is not measured or used for routing yet (see ADR 0102).
 Payment rails are mocks that settle instantly: ACH batches, cut-off times, late returns,
 card networks and settlement with the rail operator are not simulated (ADR 0016).
+
+V6: every model is simulated; no real model, embedding service, vector database, OCR,
+identity verification service, card network or MCP server is used. The mock card network
+only authorises: card holds are never captured or released by a clearing file. Dispute
+decisions record the outcome; refunds and provisional credits are not posted. Evaluation
+pipelines and AI tracing dashboards come with Parts 29 and 31; cost per successful outcome
+(Part 24) is taught from the `ai_calls` numbers, not built as a feature.
 
 ## License
 

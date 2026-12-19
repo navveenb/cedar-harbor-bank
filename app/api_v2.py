@@ -21,7 +21,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
 from app import payments
-from app.api import ClientId, require_idempotency_key
+from app.api import ClientId, payment_screen, require_idempotency_key
 from app.schemas import (
     AccountId, BeneficiaryId, Description, PaymentRequest, PositiveCents,
 )
@@ -86,7 +86,8 @@ def post_payment_v2(
                               beneficiary_id=body.payee.beneficiary_id,
                               amount_cents=body.amount.value_cents, description=body.description)
     result = payments.submit_payment(request.app.state.db, client_id, key, internal,
-                                     request.app.state.settings.queue_max_depth)
+                                     request.app.state.settings.queue_max_depth,
+                                     screen=payment_screen(request))
     content = to_v2(result.body) if result.status_code == 202 else result.body
     headers = {"Idempotent-Replayed": "true"} if result.replayed else {}
     return JSONResponse(content, status_code=result.status_code, headers=headers)

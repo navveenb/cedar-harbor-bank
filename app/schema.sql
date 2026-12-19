@@ -222,3 +222,210 @@ CREATE CONSTRAINT TRIGGER ledger_entries_balanced
     AFTER INSERT ON ledger_entries
     DEFERRABLE INITIALLY DEFERRED
     FOR EACH ROW EXECUTE FUNCTION check_transaction_balanced();
+
+-- =====================================================================
+-- V6 (Parts 19 to 23): AI integration. Everything AI is SIMULATED.
+-- =====================================================================
+
+-- Audit rows are append-only, like the ledger.
+CREATE OR REPLACE FUNCTION reject_audit_change() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'audit rows are append-only: % on % is not allowed', TG_OP, TG_TABLE_NAME
+        USING ERRCODE = 'restrict_violation';
+END;
+$$ LANGUAGE plpgsql;
+
+-- Part 19: one row per attempt the AI gateway makes. No prompt text, only its hash.
+-- Cost in micro-dollars (1,000,000 = $1.00), energy in milliwatt-hours: simulated.
+CREATE TABLE IF NOT EXISTS ai_calls (
+    id             BIGSERIAL PRIMARY KEY,
+    use_case       TEXT NOT NULL,
+    task           TEXT NOT NULL,
+    model          TEXT NOT NULL,
+    provider       TEXT NOT NULL,
+    difficulty     TEXT NOT NULL,
+    tokens_in      INTEGER NOT NULL,
+    tokens_out     INTEGER NOT NULL,
+    usd_micros     BIGINT NOT NULL,
+    energy_mwh     BIGINT NOT NULL,
+    latency_ms     INTEGER NOT NULL,
+    outcome        TEXT NOT NULL,
+    prompt_sha256  TEXT NOT NULL,
+    ref            TEXT NOT NULL DEFAULT '',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ai_calls_by_use_case ON ai_calls (use_case, created_at);
+
+-- Part 20: fraud. Batch features (a nightly job in a real bank), with their age.
+CREATE TABLE IF NOT EXISTS fraud_account_features (
+    account_id         TEXT PRIMARY KEY REFERENCES accounts (id),
+    usual_debit_cents  BIGINT,             -- average card debit over 30 days; NULL if none
+    account_age_days   INTEGER NOT NULL,
+    computed_at        TIMESTAMPTZ NOT NULL
+);
+
+-- Every fraud decision, with its reasons in plain words and the model version.
+CREATE TABLE IF NOT EXISTS fraud_decisions (
+    id             BIGSERIAL PRIMARY KEY,
+    subject        TEXT NOT NULL CHECK (subject IN ('card_authorization', 'payment')),
+    account_id     TEXT NOT NULL REFERENCES accounts (id),
+    amount_cents   BIGINT NOT NULL,
+    counterparty   TEXT NOT NULL,
+    outcome        TEXT NOT NULL CHECK (outcome IN ('approve', 'review', 'decline')),
+    decided_by     TEXT NOT NULL CHECK (decided_by IN ('hard_rule', 'rules_and_model', 'rules_only')),
+    score_bp       INTEGER CHECK (score_bp BETWEEN 0 AND 10000),  -- model score x 10,000
+    model_version  TEXT,
+    reasons        JSONB NOT NULL,
+    features       JSONB NOT NULL,
+    enforced       BOOLEAN NOT NULL,     -- false in shadow mode: recorded, not acted on
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Card authorisations (debit cards, MOCK card network). An approval is a ledger hold.
+CREATE TABLE IF NOT EXISTS card_authorizations (
+    id                   BIGSERIAL PRIMARY KEY,
+    account_id           TEXT NOT NULL REFERENCES accounts (id),
+    merchant_id          TEXT NOT NULL,
+    amount_cents         BIGINT NOT NULL CHECK (amount_cents > 0),
+    currency             CHAR(3) NOT NULL DEFAULT 'USD',
+    channel              TEXT NOT NULL CHECK (channel IN ('chip', 'contactless', 'online')),
+    location             TEXT NOT NULL,
+    status               TEXT NOT NULL CHECK (status IN ('approved', 'declined')),
+    decline_code         TEXT,
+    fraud_decision_id    BIGINT REFERENCES fraud_decisions (id),
+    hold_transaction_id  BIGINT UNIQUE REFERENCES ledger_transactions (id),
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK ((status = 'approved') = (hold_transaction_id IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS card_authorizations_by_account
+    ON card_authorizations (account_id, created_at);
+
+-- Part 21: KYC. A decision is made by a rule or a person, never by a model:
+-- the CHECK below holds even if application code has a bug.
+CREATE TABLE IF NOT EXISTS kyc_applications (
+    id               BIGSERIAL PRIMARY KEY,
+    full_name        TEXT NOT NULL,
+    date_of_birth    DATE NOT NULL,
+    address          TEXT NOT NULL,
+    document_sha256  TEXT NOT NULL,       -- the document itself lives in a document store
+    mode             TEXT NOT NULL CHECK (mode IN ('off', 'shadow', 'assist')),
+    status           TEXT NOT NULL CHECK (status IN (
+                         'in_review', 'approved', 'rejected', 'more_info_needed')),
+    decided_by       TEXT,
+    reasons          JSONB NOT NULL DEFAULT '[]',
+    extraction       JSONB,               -- what the model read, with confidence per field
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    decided_at       TIMESTAMPTZ,
+    CHECK (status = 'in_review' OR decided_by LIKE 'rule:%' OR decided_by LIKE 'person:%')
+);
+
+CREATE TABLE IF NOT EXISTS kyc_reviews (
+    id              BIGSERIAL PRIMARY KEY,
+    application_id  BIGINT NOT NULL UNIQUE REFERENCES kyc_applications (id),
+    reasons         JSONB NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
+    reviewer        TEXT,
+    decision        TEXT,
+    note            TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    closed_at       TIMESTAMPTZ
+);
+
+-- Part 22: support assistant. The semantic cache holds answers to public FAQ
+-- questions only; hand-overs wait here for a person.
+CREATE TABLE IF NOT EXISTS support_answer_cache (
+    id          BIGSERIAL PRIMARY KEY,
+    question    TEXT NOT NULL,
+    embedding   JSONB NOT NULL,
+    answer      JSONB NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS support_handoffs (
+    id           BIGSERIAL PRIMARY KEY,
+    customer_id  TEXT,
+    question     TEXT NOT NULL,
+    reason       TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'waiting' CHECK (status IN ('waiting', 'done')),
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Part 23: disputes. Synthetic customer messages, the cases, and the audit trail.
+CREATE TABLE IF NOT EXISTS customer_messages (
+    id           BIGSERIAL PRIMARY KEY,
+    customer_id  TEXT NOT NULL REFERENCES customers (id),
+    channel      TEXT NOT NULL,
+    body         TEXT NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS dispute_cases (
+    id                      BIGSERIAL PRIMARY KEY,
+    account_id              TEXT NOT NULL REFERENCES accounts (id),
+    authorization_id        BIGINT NOT NULL REFERENCES card_authorizations (id),
+    customer_statement      TEXT NOT NULL,
+    notice_date             DATE NOT NULL,
+    -- Deadlines come from rules (app/dispute_deadlines.py), set once, never by the agent.
+    provisional_credit_due  DATE NOT NULL,
+    investigation_due       DATE NOT NULL,
+    deadline_rule           TEXT NOT NULL,
+    status                  TEXT NOT NULL CHECK (status IN (
+                                'preparing', 'ready_for_review', 'needs_attention', 'decided')),
+    agent_state             JSONB NOT NULL DEFAULT '{}',   -- the agent's memory between steps
+    case_file               JSONB,
+    decided_by              TEXT CHECK (decided_by IS NULL OR decided_by LIKE 'person:%'),
+    decision                TEXT,
+    decision_note           TEXT,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at              TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE OR REPLACE FUNCTION keep_dispute_deadlines() RETURNS trigger AS $$
+BEGIN
+    IF (NEW.notice_date, NEW.provisional_credit_due, NEW.investigation_due, NEW.deadline_rule)
+       IS DISTINCT FROM
+       (OLD.notice_date, OLD.provisional_credit_due, OLD.investigation_due, OLD.deadline_rule) THEN
+        RAISE EXCEPTION 'dispute deadlines are set once, by rules'
+            USING ERRCODE = 'restrict_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS dispute_cases_keep_deadlines ON dispute_cases;
+CREATE TRIGGER dispute_cases_keep_deadlines
+    BEFORE UPDATE ON dispute_cases
+    FOR EACH ROW EXECUTE FUNCTION keep_dispute_deadlines();
+
+CREATE TABLE IF NOT EXISTS dispute_steps (
+    id          BIGSERIAL PRIMARY KEY,
+    case_id     BIGINT NOT NULL REFERENCES dispute_cases (id),
+    step_no     INTEGER NOT NULL,
+    actor       TEXT NOT NULL CHECK (actor IN ('agent', 'rules', 'person')),
+    action      TEXT NOT NULL,
+    detail      JSONB NOT NULL DEFAULT '{}',
+    usd_micros  BIGINT NOT NULL DEFAULT 0,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS dispute_steps_by_case ON dispute_steps (case_id, id);
+
+-- Part 23 contrast: compliance case summaries, a fixed workflow.
+CREATE TABLE IF NOT EXISTS compliance_summaries (
+    id          BIGSERIAL PRIMARY KEY,
+    account_id  TEXT NOT NULL REFERENCES accounts (id),
+    facts       JSONB NOT NULL,
+    summary     JSONB NOT NULL,
+    status      TEXT NOT NULL CHECK (status IN ('for_analyst', 'needs_attention')),
+    model       TEXT,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+DO $$
+DECLARE t TEXT;
+BEGIN
+    FOREACH t IN ARRAY ARRAY['ai_calls', 'fraud_decisions', 'dispute_steps'] LOOP
+        EXECUTE format('DROP TRIGGER IF EXISTS %I_append_only ON %I', t, t);
+        EXECUTE format('CREATE TRIGGER %I_append_only BEFORE UPDATE OR DELETE ON %I'
+                       ' FOR EACH ROW EXECUTE FUNCTION reject_audit_change()', t, t);
+    END LOOP;
+END $$;

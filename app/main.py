@@ -7,7 +7,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from app import api_v2
+from app import api_ai, api_v2
+from app.ai.gateway import build_gateway, close_gateway
 from app.api import api_router, health_router, install_deprecation_headers, webhook_router
 from app.cache import build_cache
 from app.config import Settings
@@ -35,16 +36,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # Shared cache (Redis) when CHB_REDIS_URL is set, otherwise no cache.
         # Never an in-process cache here: instances must stay stateless (ADR 0014).
         app.state.cache = build_cache(settings.redis_url)
+        # V6: every AI call goes through this gateway (all models SIMULATED).
+        app.state.gateway = build_gateway(settings.database_url, settings.ai_providers_down,
+                                          settings.ai_faults)
+        app.state.support = None  # the support assistant's index, built on first question
         log_event("startup", cache=app.state.cache.name)
         yield
         app.state.db.close()
         app.state.cache.close()
+        close_gateway(app.state.gateway)
         log_event("shutdown")
 
     app = FastAPI(
         title="Cedar Harbor Bank (educational simulator)",
         description="Synthetic data and mock integrations only. Not a real bank.",
-        version="v5",
+        version="v6",
         lifespan=lifespan,
     )
     app.state.settings = settings
@@ -56,6 +62,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(api_router, prefix="/v1")
     app.include_router(webhook_router, prefix="/v1")
     app.include_router(api_v2.router, prefix="/v2")
+    app.include_router(api_ai.router, prefix="/v2")  # V6: AI use cases, new in v2 only
     # The same v1 routes without a prefix, so existing clients keep working;
     # deprecated, with a Link header to their /v1 successor.
     app.include_router(api_router, deprecated=True)

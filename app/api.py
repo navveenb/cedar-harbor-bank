@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
 from app import payments, reads, transfers
+from app.ai import fraud
 from app.cache import Cache
 from app.db import PRIMARY, Database
 from app.errors import InvalidPeriod, MissingIdempotencyKey, WebhookRejected
@@ -109,7 +110,8 @@ def post_payment(
     """
     key = require_idempotency_key(idempotency_key)
     result = payments.submit_payment(_db(request), client_id, key, body,
-                                     request.app.state.settings.queue_max_depth)
+                                     request.app.state.settings.queue_max_depth,
+                                     screen=payment_screen(request))
     log_event("payment", status=result.status_code, replayed=result.replayed,
               payment_id=result.body.get("payment_id"))
     headers = {"Idempotent-Replayed": "true"} if result.replayed else {}
@@ -178,6 +180,21 @@ def _rail_event_fields(data: dict) -> dict:
     if data.get("outcome") not in ("settled", "rejected"):
         raise ValueError("unknown outcome")
     return {f: data.get(f, "") for f in fields}
+
+
+def payment_screen(request: Request) -> payments.Screen | None:
+    """V6: score payments in SHADOW mode (recorded, never acted on), unless switched off."""
+    settings, gateway = request.app.state.settings, request.app.state.gateway
+    if settings.fraud_payments_mode != "shadow":
+        return None
+
+    def screen(conn, payment: PaymentRequest) -> None:
+        decision = fraud.shadow_screen_payment(conn, gateway, payment.from_account_id,
+                                               payment.beneficiary_id, payment.amount_cents,
+                                               settings.fraud_feature_max_age_s)
+        fraud.record(conn, decision, "payment", payment.from_account_id, payment.amount_cents,
+                     payment.beneficiary_id)
+    return screen
 
 
 def require_idempotency_key(value: str | None) -> str:

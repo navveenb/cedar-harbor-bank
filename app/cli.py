@@ -6,6 +6,16 @@
     python -m app.cli dead-letters [--all]     # inspect events that gave up (V4)
     python -m app.cli replay-dead-letter ID    # put one back in the queue (V4)
     python -m app.cli payment-log ID           # a payment's saga steps (V5)
+
+V6 (AI, all models SIMULATED):
+
+    python -m app.cli ai-usage                 # AI calls, cost and energy, last 24 hours
+    python -m app.cli fraud-features           # the nightly batch feature job, run now
+    python -m app.cli kyc-queue                # applications waiting for a person
+    python -m app.cli kyc-decide ID --reviewer NAME --decision approved|rejected|more_info_needed
+    python -m app.cli dispute-log ID           # a dispute case: deadlines, steps, case file
+    python -m app.cli dispute-decide ID --reviewer NAME --decision accept_claim|deny_claim
+    python -m app.cli compliance-summary ACCOUNT_ID
 """
 
 from __future__ import annotations
@@ -19,6 +29,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from app import accounts, ledger, outbox, payments
+from app.ai import compliance, disputes, fraud, gateway, kyc
 from app.db import apply_schema
 
 FIRST_NAMES = ["Avery", "Jordan", "Riley", "Casey", "Morgan", "Quinn", "Rowan", "Sage",
@@ -74,6 +85,20 @@ def main() -> None:
     replay_parser.add_argument("id", type=int)
     log_parser = sub.add_parser("payment-log", help="show a payment's saga steps")
     log_parser.add_argument("id", type=int)
+    sub.add_parser("ai-usage", help="AI calls, cost and energy (simulated), last 24 hours")
+    sub.add_parser("fraud-features", help="refresh the fraud batch features now")
+    sub.add_parser("kyc-queue", help="KYC applications waiting for a person")
+    kyc_parser = sub.add_parser("kyc-decide", help="a person decides a KYC review")
+    dispute_log = sub.add_parser("dispute-log", help="show a dispute case and its audit trail")
+    dispute_parser = sub.add_parser("dispute-decide", help="a person decides a dispute")
+    for decide, choices in ((kyc_parser, ("approved", "rejected", "more_info_needed")),
+                            (dispute_parser, ("accept_claim", "deny_claim"))):
+        decide.add_argument("id", type=int)
+        decide.add_argument("--reviewer", required=True)
+        decide.add_argument("--decision", required=True, choices=choices)
+        decide.add_argument("--note", default="")
+    dispute_log.add_argument("id", type=int)
+    sub.add_parser("compliance-summary", help="summarise an account's alerts").add_argument("account")
     args = parser.parse_args()
 
     conninfo = os.environ["CHB_DATABASE_URL"]
@@ -84,7 +109,49 @@ def main() -> None:
         print(f"created {seed(conninfo, args.customers)} synthetic customers")
     else:
         with psycopg.connect(conninfo, autocommit=True, row_factory=dict_row) as conn:
-            _ops_command(conn, args)
+            try:
+                handled = _ai_command(conn, args, conninfo)
+            except (kyc.KycError, disputes.DisputeError) as exc:
+                raise SystemExit(str(exc)) from None
+            if not handled:
+                _ops_command(conn, args)
+
+
+def _ai_command(conn: psycopg.Connection, args: argparse.Namespace, conninfo: str) -> bool:
+    """V6 operator commands. Returns False for commands that are not about AI."""
+    if args.command == "ai-usage":
+        for row in gateway.call_summary(conn):
+            print(json.dumps(row, default=str))
+    elif args.command == "fraud-features":
+        print(f"refreshed batch features for {fraud.refresh_batch_features(conn)} accounts")
+    elif args.command == "kyc-queue":
+        for row in kyc.open_reviews(conn):
+            print(f"kyc_{row['application_id']}  {row['full_name']}: {'; '.join(row['reasons'])}")
+    elif args.command == "kyc-decide":
+        with conn.transaction():
+            row = kyc.decide_review(conn, args.id, args.reviewer, args.decision, args.note)
+        print(f"kyc_{row['id']}: {row['status']} by {row['decided_by']}")
+    elif args.command == "dispute-log":
+        case = disputes.load(conn, args.id)
+        print(f"dsp_{case['id']}: {case['status']}; provisional credit due"
+              f" {case['provisional_credit_due']}, investigation due {case['investigation_due']}"
+              f" ({case['deadline_rule']})")
+        for step in disputes.steps(conn, args.id):
+            print(f"  {step['step_no']:>3} {step['actor']:<7}{step['action']:<32}"
+                  f"{json.dumps(step['detail'])[:90]}")
+        print(json.dumps(case["case_file"], indent=2, default=str))
+    elif args.command == "dispute-decide":
+        row = disputes.decide_case(conn, args.id, args.reviewer, args.decision, args.note)
+        print(f"dsp_{row['id']}: {row['decision']} by {row['decided_by']}")
+    elif args.command == "compliance-summary":
+        ai = gateway.build_gateway(conninfo)
+        with conn.transaction():
+            summary = compliance.summarise_account(conn, ai, args.account)
+        gateway.close_gateway(ai)
+        print(json.dumps(summary, indent=2))
+    else:
+        return False
+    return True
 
 
 def _ops_command(conn: psycopg.Connection, args: argparse.Namespace) -> None:
