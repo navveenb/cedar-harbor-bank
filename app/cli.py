@@ -1,15 +1,23 @@
-"""Command line tasks: python -m app.cli migrate | seed --customers N"""
+"""Command line tasks.
+
+    python -m app.cli migrate
+    python -m app.cli seed --customers N
+    python -m app.cli queue                    # outbox: pending, done, dead (V4)
+    python -m app.cli dead-letters [--all]     # inspect events that gave up (V4)
+    python -m app.cli replay-dead-letter ID    # put one back in the queue (V4)
+"""
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import random
 
 import psycopg
 from psycopg.rows import dict_row
 
-from app import accounts, ledger
+from app import accounts, ledger, outbox
 from app.db import apply_schema
 
 FIRST_NAMES = ["Avery", "Jordan", "Riley", "Casey", "Morgan", "Quinn", "Rowan", "Sage",
@@ -58,14 +66,37 @@ def main() -> None:
     sub.add_parser("migrate", help="create or update the schema")
     seed_parser = sub.add_parser("seed", help="create synthetic customers")
     seed_parser.add_argument("--customers", type=int, default=1_000)
+    sub.add_parser("queue", help="count outbox events by status")
+    dead_parser = sub.add_parser("dead-letters", help="list dead-lettered events")
+    dead_parser.add_argument("--all", action="store_true", help="include replayed ones")
+    replay_parser = sub.add_parser("replay-dead-letter", help="send one back to the queue")
+    replay_parser.add_argument("id", type=int)
     args = parser.parse_args()
 
     conninfo = os.environ["CHB_DATABASE_URL"]
     if args.command == "migrate":
         apply_schema(conninfo)
         print("schema applied")
-    else:
+    elif args.command == "seed":
         print(f"created {seed(conninfo, args.customers)} synthetic customers")
+    else:
+        with psycopg.connect(conninfo, autocommit=True, row_factory=dict_row) as conn:
+            _ops_command(conn, args)
+
+
+def _ops_command(conn: psycopg.Connection, args: argparse.Namespace) -> None:
+    """Operator commands for the payment queue (V4)."""
+    if args.command == "queue":
+        print(json.dumps(outbox.queue_stats(conn)))
+    elif args.command == "dead-letters":
+        rows = outbox.list_dead_letters(conn, include_replayed=args.all)
+        for row in rows:
+            print(json.dumps(row, default=str))
+        print(f"{len(rows)} dead letter(s)")
+    elif outbox.replay(conn, args.id):
+        print(f"dead letter {args.id} is back in the queue")
+    else:
+        raise SystemExit(f"dead letter {args.id} not found or already replayed")
 
 
 if __name__ == "__main__":

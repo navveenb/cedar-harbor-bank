@@ -71,6 +71,80 @@ CREATE INDEX IF NOT EXISTS ledger_entries_account_created
 -- nothing needs still slows every insert, so it goes.
 DROP INDEX IF EXISTS ledger_entries_account_history;
 
+-- V4 (Part 16): payments to payees at other banks, sent over a (mock) rail.
+-- The money is held in the ledger (pending layer) until the rail's outcome.
+CREATE TABLE IF NOT EXISTS payments (
+    id                   BIGSERIAL PRIMARY KEY,
+    from_account_id      TEXT NOT NULL REFERENCES accounts (id),
+    rail                 TEXT NOT NULL CHECK (rail IN ('ach', 'rtp', 'fednow')),
+    beneficiary_id       TEXT NOT NULL,      -- synthetic payee id, never a real account number
+    amount_cents         BIGINT NOT NULL CHECK (amount_cents > 0),
+    currency             CHAR(3) NOT NULL DEFAULT 'USD',
+    description          TEXT NOT NULL DEFAULT '',
+    status               TEXT NOT NULL CHECK (status IN ('pending', 'sent', 'settled', 'failed')),
+    hold_transaction_id  BIGINT NOT NULL UNIQUE REFERENCES ledger_transactions (id),
+    rail_reference       TEXT,
+    failure_reason       TEXT,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Transactional outbox, also used as the work queue (app/outbox.py, ADR 0016).
+CREATE TABLE IF NOT EXISTS outbox_events (
+    id               BIGSERIAL PRIMARY KEY,
+    event_id         UUID NOT NULL UNIQUE DEFAULT gen_random_uuid(),
+    topic            TEXT NOT NULL,
+    payload          JSONB NOT NULL,
+    -- Events from outside carry the sender's id, so a redelivery is dropped.
+    dedupe_key       TEXT UNIQUE,
+    status           TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'done', 'dead')),
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    locked_by        TEXT,
+    locked_until     TIMESTAMPTZ,
+    last_error       TEXT,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    processed_at     TIMESTAMPTZ
+);
+-- Workers look only at waiting rows; the partial index stays small as done rows pile up.
+CREATE INDEX IF NOT EXISTS outbox_events_ready
+    ON outbox_events (next_attempt_at, id) WHERE status = 'pending';
+
+-- Idempotent consumers: one row per (consumer, event) that has been handled.
+CREATE TABLE IF NOT EXISTS processed_events (
+    consumer      TEXT NOT NULL,
+    event_id      UUID NOT NULL,
+    processed_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (consumer, event_id)
+);
+
+-- Events that failed too often: inspect with `python -m app.cli dead-letters`, then replay.
+CREATE TABLE IF NOT EXISTS dead_letters (
+    id           BIGSERIAL PRIMARY KEY,
+    outbox_id    BIGINT NOT NULL REFERENCES outbox_events (id),
+    event_id     UUID NOT NULL,
+    topic        TEXT NOT NULL,
+    payload      JSONB NOT NULL,
+    attempts     INTEGER NOT NULL,
+    last_error   TEXT,
+    failed_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    replayed_at  TIMESTAMPTZ
+);
+
+-- The MOCK rail's own records (app/rails.py). In a real bank this is the
+-- partner's database, not ours; it lives here only so the simulator can run.
+CREATE TABLE IF NOT EXISTS mock_rail_payments (
+    payment_ref      TEXT PRIMARY KEY,
+    rail             TEXT NOT NULL,
+    beneficiary      TEXT NOT NULL,
+    amount_cents     BIGINT NOT NULL,
+    rail_reference   TEXT NOT NULL,
+    outcome          TEXT NOT NULL,
+    reason           TEXT NOT NULL DEFAULT '',
+    times_received   INTEGER NOT NULL DEFAULT 1,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- Remembers the outcome of each money-moving request, per client and key.
 CREATE TABLE IF NOT EXISTS idempotency_keys (
     client_id       TEXT NOT NULL,

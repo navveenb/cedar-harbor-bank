@@ -9,13 +9,14 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Header, Path, Query, Request, Response
 from fastapi.responses import JSONResponse
 
-from app import reads, transfers
+from app import payments, reads, transfers
 from app.cache import Cache
 from app.db import PRIMARY, Database
 from app.errors import InvalidPeriod, MissingIdempotencyKey
 from app.observability import log_event
 from app.schemas import (
-    ACCOUNT_ID_PATTERN, BalanceResponse, HistoryResponse, TransferRequest, TransferResponse,
+    ACCOUNT_ID_PATTERN, BalanceResponse, HistoryResponse, PaymentRequest, PaymentResponse,
+    TransferRequest, TransferResponse,
 )
 from app.security import require_api_key
 
@@ -71,6 +72,32 @@ def post_transfer(
               transfer_id=result.body.get("transfer_id"))
     headers = {"Idempotent-Replayed": "true"} if result.replayed else {}
     return JSONResponse(result.body, status_code=result.status_code, headers=headers)
+
+
+@api_router.post("/payments", status_code=202, response_model=PaymentResponse)
+def post_payment(
+    body: PaymentRequest,
+    request: Request,
+    client_id: ClientId,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> JSONResponse:
+    """Pay a payee at another bank over a (mock) rail. Asynchronous (V4).
+
+    202 Accepted means the money is reserved and the payment is queued, not
+    that it has arrived. Poll GET /payments/{id} for the outcome.
+    """
+    key = _require_idempotency_key(idempotency_key)
+    result = payments.submit_payment(_db(request), client_id, key, body,
+                                     request.app.state.settings.queue_max_depth)
+    log_event("payment", status=result.status_code, replayed=result.replayed,
+              payment_id=result.body.get("payment_id"))
+    headers = {"Idempotent-Replayed": "true"} if result.replayed else {}
+    return JSONResponse(result.body, status_code=result.status_code, headers=headers)
+
+
+@api_router.get("/payments/{payment_id}", response_model=PaymentResponse)
+def get_payment(payment_id: Annotated[int, Path(ge=1)], request: Request) -> dict:
+    return payments.get_payment(_db(request), payment_id).to_body()
 
 
 @api_router.get("/accounts/{account_id}/balance", response_model=BalanceResponse)

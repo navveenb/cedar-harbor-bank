@@ -15,7 +15,7 @@ of the course, so you can see exactly what changed and why.
 | `v1` | One application and one database: ledger, transfers, idempotency | 10, 11 | Done |
 | `v2` | Horizontal scaling: stateless instances, load balancer, read replica | 14 | Done |
 | `v3` | Caching and database optimisation | 15 | Done |
-| `v4` | Asynchronous payments | 16 | Planned |
+| `v4` | Asynchronous payments | 16 | Done |
 | `v5` | Service extraction | 17 | Planned |
 | `v6` | AI integration | 19 to 23 | Planned |
 | `v7` | Resilience and observability | 26, 31 | Planned |
@@ -120,6 +120,59 @@ curl -s localhost:8000/health                    # "cache": "unreachable", "stat
 
 Run the lab with the dev replica running (or not started at all): a stopped replica can
 fall too far behind the lab's writes; `bash scripts/dev_postgres.sh destroy` resets both.
+
+## What V4 adds (Part 16: asynchronous payments)
+
+Payments to payees at other banks over a **mock** payment rail (ACH, RTP or FedNow in name;
+no real network is involved). ADR 0016.
+
+- **`POST /payments`** (Idempotency-Key required) answers **202 Accepted**. One database
+  transaction writes the idempotency key, a **ledger hold** for the amount (money reserved,
+  not moved), the `payments` row and a `payment.submitted` event in the **transactional
+  outbox** (`outbox_events`). **`GET /payments/{id}`** shows `pending`, `sent`, `settled`
+  or `failed`.
+- **A worker** (`python -m app.worker`) claims events with `FOR UPDATE SKIP LOCKED` and a
+  30-second lease, calls the rail with `payment_ref` (`pay_<id>`) as the rail's idempotency
+  key, then applies the rail's outcome: **capture** the hold (settled) or **release** it
+  (rejected). Run several workers; they never take the same event.
+- **At-least-once delivery, idempotent consumers**: an inbox check on the rail's event id
+  (`dedupe_key`), a `processed_events` row per consumer and event, the payment's status
+  under a row lock, and underneath, the ledger's own "capture or release once" rule.
+- **Retries with exponential backoff and full jitter**, then a **dead-letter table** after
+  6 deliveries: `python -m app.cli dead-letters`, `python -m app.cli replay-dead-letter ID`,
+  `python -m app.cli queue`. Money for a dead-lettered payment stays on hold.
+- **Backpressure**: above `CHB_QUEUE_MAX_DEPTH` waiting events (default 1,000),
+  `POST /payments` answers `503` with `Retry-After: 5` before reserving anything.
+- **A mock rail that misbehaves on demand** (`app/rails.py`): `CHB_RAIL_LATENCY_MS`,
+  `CHB_RAIL_FAILURE_RATE`, `CHB_RAIL_DUPLICATE_RATE`; payees starting `ben_closed` are
+  rejected. Its records sit in `mock_rail_payments`, standing in for the partner's database.
+- New internal account `acc_payments_outbound` receives captured payments (settlement with
+  the rail operator is not simulated).
+
+What it costs: the customer sees "accepted", not "arrived"; a worker process to run and
+watch; queue load on the primary; dead letters someone must handle.
+
+### Try it (V4)
+
+```bash
+bash scripts/dev_postgres.sh start
+export CHB_DATABASE_URL="$(bash scripts/dev_postgres.sh url)" CHB_API_KEY="pick-a-long-random-string"
+python3 -m app.cli migrate && python3 -m app.cli seed --customers 100
+
+python3 -m scripts.payments_demo        # three acts: bad day, outage + dead letters, replay
+
+uvicorn app.main:create_app --factory --port 8000 --no-access-log &
+CHB_RAIL_LATENCY_MS=300 CHB_RAIL_FAILURE_RATE=0.3 CHB_RAIL_DUPLICATE_RATE=1 python3 -m app.worker &
+
+curl -s -X POST localhost:8000/payments -H "X-API-Key: $CHB_API_KEY" \
+  -H "Idempotency-Key: rent-2026-12" -H "Content-Type: application/json" \
+  -d '{"from_account_id":"acc_000001","rail":"rtp","beneficiary_id":"ben_landlord","amount_cents":50000}'
+# 202 {"payment_id": ..., "status": "pending", ...}; a second, identical call is a replay
+curl -s -H "X-API-Key: $CHB_API_KEY" localhost:8000/payments/1     # soon "settled"
+python3 -m app.cli queue                                            # {"pending": 0, "done": 2, "dead": 0}
+```
+
+Stop the background processes with `kill %1 %2` (or by their process ids).
 
 ## Run it locally (no Docker)
 
@@ -236,6 +289,8 @@ read `CHB_TEST_REPLICA_URL` and are skipped without it. Tests that need Redis st
 | `tests/test_history_cache.py` | V3: hit and miss, invalidation after a transfer, two instances sharing Redis vs stale in-process caches, TTL, Redis down (fail open), statement periods |
 | `tests/test_redis_client.py` | V3: the hand-written RESP client against a real `redis-server` (started by the tests in `/tmp`) |
 | `tests/test_perf_lab.py` | V3: the new index removes discarded rows; partition pruning for statements but not balances; the lab never touches the real ledger |
+| `tests/test_payments_async.py` | V4: hold + payment + event in one transaction (and nothing when the event write fails); idempotent submit; settle and reject; a duplicating rail; the same event delivered twice; out-of-order outcomes; retries with backoff; dead letters and replay; poison events; backpressure; a worker dying mid-payment; a chaos run that keeps every invariant; the demo |
+| `tests/test_outbox.py` | V4: four workers in parallel claim 200 events with none taken twice; leases; bounded queue depth; backoff ceilings and jitter; unknown topics |
 
 Exercises:
 
@@ -249,6 +304,9 @@ Exercises:
   read which customer harm each failing test describes.
 - (V3) In `app/ledger.py`, change the history `ORDER BY` back to `e.id DESC` and run
   `python3 -m scripts.perf_lab`. Which plan changes, and why?
+- (V4) In `app/payments.py`, remove `consume_once` and the status check from
+  `apply_rail_outcome`, then run `bash scripts/run_tests.sh tests/test_payments_async.py`.
+  What still stops a double capture, and what goes wrong instead?
 
 ## Load test
 
@@ -280,17 +338,21 @@ app/
   transfers.py      the transfer use case (one database transaction)
   reads.py          balance and history use cases, each with its consistency
   cache.py          caching rules (what may never be cached) and cache back ends
+  payments.py       payments over a rail: submit, send, apply the outcome (V4)
+  outbox.py         transactional outbox used as the queue; retries, dead letters
+  worker.py         the payment worker process (python -m app.worker)
+  rails.py          what a payment rail looks like, and the MOCK rail
   redis_client.py   a tiny Redis client: just enough RESP for the cache
   api.py            HTTP routes
   schemas.py        request/response models and validation
   security.py       demo API key check
   observability.py  JSON logs, request ids, safe error answers
   errors.py         domain errors and their HTTP codes
-  cli.py            migrate and seed commands
+  cli.py            migrate, seed, queue, dead-letters, replay-dead-letter
 deploy/nginx/       load balancer configuration
 deploy/postgres/    replication setup for the primary and the replica
 scripts/            dev_postgres.sh, dev_redis.sh, run_tests.sh, load.py,
-                    perf_lab.py, wrong_balance_demo.py
+                    perf_lab.py, wrong_balance_demo.py, payments_demo.py
 tests/              pytest suite
 docs/adr/           architecture decision records
 docs/performance/   measured query plans
@@ -316,12 +378,13 @@ FFIEC guidance, NYDFS Part 500). None of them is implemented here.
 
 ## Not built yet (by design)
 
-Queues and payment rails such as ACH, cards, FedNow and RTP (V4), separate services (V5),
-AI features (V6), resilience and observability dashboards (V7) and the production-readiness
-simulation (V8) arrive in later checkpoints. Balance snapshots are recorded as the next step
+Separate services (V5), AI features (V6), resilience and observability dashboards (V7)
+and the production-readiness simulation (V8) arrive in later checkpoints. Balance snapshots are recorded as the next step
 for balance reads (ADR 0015) and not built. Partitioning is shown in the lab only. Holds
 exist in the ledger module and the seed data, but there is no HTTP endpoint for card
 authorisations yet. Replica lag is not measured or used for routing yet (see ADR 0005).
+Payment rails are mocks that settle instantly: ACH batches, cut-off times, late returns,
+card networks and settlement with the rail operator are not simulated (ADR 0016).
 
 ## License
 

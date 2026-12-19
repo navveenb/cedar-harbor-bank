@@ -20,6 +20,7 @@ The sixth question matters most: it says when this decision should change.
 | [0005](0005-read-routing-and-replication-lag.md) | Read routing: replicas for history, the primary for money decisions | V2 | 14 |
 | [0006](0006-stateless-containers-behind-a-load-balancer.md) | Stateless app containers behind a load balancer | V2 | 14 |
 | [0015](0015-what-may-and-may-never-be-cached.md) | What may and may never be cached (queries first, then a shared cache for history only) | V3 | 15 |
+| [0016](0016-synchronous-or-asynchronous-payments.md) | Asynchronous payments: transactional outbox as the queue, idempotent consumers, retries, dead letters | V4 | 16 |
 
 **Numbering.** From V3 on, repo ADRs use the course's ADR register numbers (ADR-015 is
 "What may and may never be cached" in the course and `0015` here). ADRs 0001 to 0006 were

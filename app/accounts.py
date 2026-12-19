@@ -13,6 +13,9 @@ from app.errors import AccountNotFound, UnknownAccountInTransfer
 
 FUNDING_ACCOUNT_ID = "acc_bank_funding"
 MERCHANT_ACCOUNT_ID = "acc_card_merchants"
+# V4: money on its way to other banks. A captured payment hold lands here; in a
+# real bank this account is settled with the rail operator (not simulated).
+OUTBOUND_ACCOUNT_ID = "acc_payments_outbound"
 
 
 @dataclass(frozen=True)
@@ -49,9 +52,10 @@ def open_account(
 
 
 def ensure_internal_accounts(conn: psycopg.Connection) -> None:
-    """Internal accounts the simulator needs: a funding source and a card merchant pool."""
+    """Internal accounts the simulator needs: funding, card merchants, outbound payments."""
     open_account(conn, FUNDING_ACCOUNT_ID, "Simulator funding", kind="internal", allow_negative=True)
     open_account(conn, MERCHANT_ACCOUNT_ID, "Mock card merchants", kind="internal")
+    open_account(conn, OUTBOUND_ACCOUNT_ID, "Outbound payments clearing", kind="internal")
 
 
 def get_account(conn: psycopg.Connection, account_id: str) -> Account:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
@@ -29,6 +29,37 @@ class TransferRequest(BaseModel):
         if self.from_account_id == self.to_account_id:
             raise ValueError("from_account_id and to_account_id must differ")
         return self
+
+
+BeneficiaryId = Annotated[str, StringConstraints(pattern=r"^ben_[a-z0-9_]{1,40}$")]
+
+
+class PaymentRequest(BaseModel):
+    """A payment to a payee at another bank (V4). Payees are synthetic ids, never
+    real account or routing numbers."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    from_account_id: AccountId
+    rail: Literal["ach", "rtp", "fednow"]
+    beneficiary_id: BeneficiaryId
+    amount_cents: PositiveCents
+    description: Description = ""
+
+
+class PaymentResponse(BaseModel):
+    payment_id: int
+    status: str = Field(description="pending, sent, settled or failed")
+    from_account_id: str
+    rail: str
+    beneficiary_id: str
+    amount_cents: int
+    currency: str
+    description: str
+    rail_reference: str | None
+    failure_reason: str | None
+    created_at: datetime
+    updated_at: datetime
 
 
 class TransferResponse(BaseModel):

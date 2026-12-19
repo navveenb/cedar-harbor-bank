@@ -1,6 +1,7 @@
-# Checkpoint V3: two stateless app instances behind nginx, a PostgreSQL
-# primary for writes and money decisions, a streaming read replica, and a
-# shared Redis cache for transaction history pages only (ADR 0015).
+# Checkpoint V4: two stateless app instances behind nginx, a PostgreSQL
+# primary for writes and money decisions, a streaming read replica, a
+# shared Redis cache for transaction history pages only (ADR 0015), and a
+# payment worker that sends queued payments to the mock rail (ADR 0016).
 #
 # Not tested in the course environment (no Docker daemon there); the same
 # setup runs without Docker through scripts/dev_postgres.sh and dev_redis.sh.
@@ -89,6 +90,22 @@ services:
   app2:
     <<: *app
     hostname: app2
+
+  # Takes payment events from the outbox (PostgreSQL) and calls the MOCK rail,
+  # which runs inside this process at V4. Scale with: docker compose up --scale worker=3
+  # (SKIP LOCKED keeps workers off each other's events). Make the rail misbehave
+  # with the CHB_RAIL_* variables.
+  worker:
+    build: .
+    command: ["python", "-m", "app.worker"]
+    environment:
+      CHB_DATABASE_URL: *primary-url
+      CHB_RAIL_LATENCY_MS: ${CHB_RAIL_LATENCY_MS:-0}
+      CHB_RAIL_FAILURE_RATE: ${CHB_RAIL_FAILURE_RATE:-0}
+      CHB_RAIL_DUPLICATE_RATE: ${CHB_RAIL_DUPLICATE_RATE:-0}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
 
   lb:
     image: nginx:1.27-alpine

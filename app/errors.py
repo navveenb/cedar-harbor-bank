@@ -8,6 +8,7 @@ class BankError(Exception):
 
     code = "bank_error"
     status_code = 400
+    headers: dict[str, str] = {}
 
     def __init__(self, message: str) -> None:
         super().__init__(message)
@@ -49,6 +50,19 @@ class IdempotencyKeyReused(BankError):
 
     code = "idempotency_key_reused"
     status_code = 422
+
+
+class PaymentNotFound(BankError):
+    code = "payment_not_found"
+    status_code = 404
+
+
+class QueueBusy(BankError):
+    """Backpressure (V4): the payment queue is too deep; nothing was reserved."""
+
+    code = "payments_busy"
+    status_code = 503
+    headers = {"Retry-After": "5"}
 
 
 class InvalidPeriod(BankError):

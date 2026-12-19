@@ -43,7 +43,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(
         title="Cedar Harbor Bank (educational simulator)",
         description="Synthetic data and mock integrations only. Not a real bank.",
-        version="v3",
+        version="v4",
         lifespan=lifespan,
     )
     app.state.settings = settings
@@ -55,4 +55,4 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
 
 async def _bank_error_handler(_: Request, exc: BankError) -> JSONResponse:
-    return JSONResponse(exc.to_body(), status_code=exc.status_code)
+    return JSONResponse(exc.to_body(), status_code=exc.status_code, headers=exc.headers)
