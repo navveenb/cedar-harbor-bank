@@ -3,7 +3,7 @@
 The pool is deliberately small and readable. A production system would use a
 battle-tested pool (for example psycopg_pool or PgBouncer) instead.
 
-Read routing (ADR 0005): every read states the consistency it needs.
+Read routing (ADR 0102): every read states the consistency it needs.
 
 * STRONG   - balances and anything used for a money decision: primary only.
 * EVENTUAL - display data such as transaction history: the replica if one is

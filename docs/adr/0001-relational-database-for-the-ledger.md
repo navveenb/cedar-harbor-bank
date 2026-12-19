@@ -1,6 +1,11 @@
-# ADR 0002: Relational database with a double-entry, append-only ledger
+# ADR 0001: Relational database for the ledger at launch
+
+The chosen design: PostgreSQL with a double-entry, append-only ledger.
 
 Status: accepted · Checkpoint V1 · Course parts 11 and 12
+
+Course ADR-001 (file 0002 at tags v1 to v5). Section 4 also builds the "entries are immutable,
+corrected by reversals" half of course ADR-011 (see ADR 0011).
 
 ## 1. What problem are we solving?
 We need a system of record for money that never loses or invents a cent, and that

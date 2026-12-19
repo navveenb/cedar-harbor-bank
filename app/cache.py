@@ -17,7 +17,7 @@ the use cases:
 * NoCache     - caching switched off (the default; V2 behaviour).
 * MemoryCache - a dict in this process. Fine for one instance and for tests,
                 wrong behind a load balancer: an invalidation on app1 never
-                reaches app2's dict (ADR 0006 says no state in process memory).
+                reaches app2's dict (ADR 0014 says no state in process memory).
 * RedisCache  - one shared Redis for every instance, through the tiny client
                 in app/redis_client.py.
 
@@ -51,10 +51,10 @@ POLICY: dict[str, CachePolicy] = {
     # Never cached: money decisions read these, or they must commit with the ledger.
     "available_balance": CachePolicy(False, 0, "payments are approved from it; it must include every committed write"),
     "posted_balance": CachePolicy(False, 0, "shown beside the available balance; customers act on it"),
-    "funds_check": CachePolicy(False, 0, "read under a row lock inside the transfer's own transaction (ADR 0004)"),
-    "idempotency_answer": CachePolicy(False, 0, "stored in the same transaction as the ledger entries (ADR 0003)"),
+    "funds_check": CachePolicy(False, 0, "read under a row lock inside the transfer's own transaction (ADR 0101)"),
+    "idempotency_answer": CachePolicy(False, 0, "stored in the same transaction as the ledger entries (ADR 0011)"),
     "account_for_money_movement": CachePolicy(False, 0, "currency and limits are read under a row lock when money moves"),
-    # Cacheable: display data that is already allowed to lag (ADR 0005).
+    # Cacheable: display data that is already allowed to lag (ADR 0102).
     TRANSACTION_HISTORY: CachePolicy(True, 30, "display only; already read from a replica that may lag; "
                                                 "the TTL caps how stale a page can be"),
 }

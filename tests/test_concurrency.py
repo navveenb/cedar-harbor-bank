@@ -1,4 +1,4 @@
-"""Simultaneous withdrawals cannot overdraw an account (row locking, ADR 0004)."""
+"""Simultaneous withdrawals cannot overdraw an account (row locking, ADR 0101)."""
 
 from __future__ import annotations
 

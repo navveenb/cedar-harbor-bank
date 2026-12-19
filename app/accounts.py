@@ -71,7 +71,7 @@ def lock_accounts(conn: psycopg.Connection, account_ids: set[str]) -> dict[str, 
     """Lock account rows for the rest of the current transaction.
 
     Rows are locked in id order so two transfers between the same pair of
-    accounts cannot deadlock. See docs/adr/0004-concurrency-row-locking.md.
+    accounts cannot deadlock. See docs/adr/0101-pessimistic-row-locking.md.
     """
     rows = conn.execute(
         "SELECT id, kind, currency, allow_negative FROM accounts"

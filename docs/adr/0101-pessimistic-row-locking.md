@@ -1,6 +1,9 @@
-# ADR 0004: Pessimistic row locking for balance checks
+# ADR 0101: Pessimistic row locking for balance checks
 
 Status: accepted · Checkpoint V1 · Course parts 7 and 11
+
+Repo-only ADR (file 0004 at tags v1 to v5). The course teaches locking in Parts 7 and 11
+without an ADR of its own, so this record has no course number.
 
 ## 1. What problem are we solving?
 Two withdrawals of $70 arrive at the same moment from an account holding $100. Each checks

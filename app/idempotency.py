@@ -3,7 +3,7 @@
 The key row is written in the same database transaction as the ledger
 entries. Either both commit or neither does, so there is no window where
 money moved but the key was not recorded (or the other way round).
-See docs/adr/0003-idempotency-keys.md.
+See docs/adr/0011-idempotency-keys-and-immutable-entries.md.
 """
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-"""Stateless app (ADR 0006): any instance can answer any request, including retries.
+"""Stateless app (ADR 0014): any instance can answer any request, including retries.
 
 Starts two real uvicorn processes on the same database. Covers the spec's
 failure segment for Part 14: "A server dies after processing a payment".

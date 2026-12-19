@@ -1,6 +1,9 @@
-# ADR 0005: Read routing: replicas for history, the primary for money decisions
+# ADR 0102: Read routing: replicas for history, the primary for money decisions
 
 Status: accepted · Checkpoint V2 · Course part 14
+
+Repo-only ADR (file 0005 at tags v1 to v5). Part 14's course ADR is ADR-014 (infrastructure,
+ADR 0014 here); read routing has no course number.
 
 ## 1. What problem are we solving?
 At one million customers the primary's CPU sits at 85%, and most of the load is reads:

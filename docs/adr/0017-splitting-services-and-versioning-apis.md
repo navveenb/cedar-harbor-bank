@@ -18,7 +18,7 @@ it improves. The spec's failure segment: *"A downstream service times out."*
 - No new packages in the course repo.
 
 ## 3. What alternatives exist?
-- Stay a modular monolith (ADR 0001 and course ADR-008).
+- Stay a modular monolith (ADR 0008).
 - Microservices everywhere: accounts, ledger, transfers, payments, notifications.
 - Extract the ledger.
 - Extract **one** service along the clearest boundary: the payment rail adapter (chosen).

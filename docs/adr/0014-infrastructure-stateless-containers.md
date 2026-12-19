@@ -1,6 +1,10 @@
-# ADR 0006: Stateless app containers behind a load balancer
+# ADR 0014: Infrastructure: serverless, containers or VMs
+
+The chosen design: stateless app containers behind a load balancer.
 
 Status: accepted · Checkpoint V2 · Course part 14 (infrastructure ADR)
+
+Course ADR-014 (file 0006 at tags v1 to v5).
 
 ## 1. What problem are we solving?
 One app process is a single point of failure and a ceiling on throughput. We want several

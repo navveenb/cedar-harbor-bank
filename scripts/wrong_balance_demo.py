@@ -7,7 +7,7 @@ The customer pays $500 rent; the cached copy still says $600. A second $500
 payment, approved from the copy, would send money that is not there.
 
 Then the same steps in the bank's real design: the funds check reads the
-ledger under a row lock (ADR 0004), so the second payment is refused, and
+ledger under a row lock (ADR 0101), so the second payment is refused, and
 the cache module refuses to store a balance at all (ADR 0015).
 """
 

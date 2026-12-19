@@ -1,6 +1,9 @@
-# ADR 0003: Idempotency keys on every money-moving request
+# ADR 0011: Every money-moving request carries an idempotency key; entries are immutable, corrected by reversals
 
 Status: accepted · Checkpoint V1 · Course part 11
+
+Course ADR-011 (file 0003 at tags v1 to v5). This record covers the idempotency key; the
+immutable entries and reversals are built and explained in ADR 0001, section 4.
 
 ## 1. What problem are we solving?
 The $500 scenario: a customer sends $500, the server debits the account, then the app

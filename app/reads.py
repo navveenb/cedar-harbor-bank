@@ -1,7 +1,7 @@
 """Read use cases for accounts. Each one states the consistency it needs.
 
 * Balance: STRONG. Customers and code make money decisions from it, so it
-  must never come from a lagging replica (ADR 0005) or from a cache
+  must never come from a lagging replica (ADR 0102) or from a cache
   (ADR 0015). This function does not even receive the cache.
 * History: EVENTUAL. A list that is a second behind is acceptable, and it is
   the most frequent, heaviest read, so it goes to the replica, and (V3) its

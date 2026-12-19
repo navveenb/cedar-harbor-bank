@@ -10,8 +10,8 @@ stage: *"A wrong balance appears."*
 
 ## 2. What constraints do we have?
 - An available balance used to approve a payment must include every committed write
-  (strong consistency, ADR 0005). A copy, however recent, can be wrong.
-- Instances are stateless behind a load balancer (ADR 0006): whatever one instance
+  (strong consistency, ADR 0102). A copy, however recent, can be wrong.
+- Instances are stateless behind a load balancer (ADR 0014): whatever one instance
   invalidates, every other instance must see.
 - The cache must never become a dependency: if it is slow or down, the bank still works.
 - No new packages at this checkpoint (the course repo stays small and readable).
@@ -37,10 +37,10 @@ turned that into reading the 50 rows returned. See
 |---|---|---|
 | Available balance | Never | Payments are approved from it |
 | Posted balance | Never | Shown beside the available balance; customers act on it |
-| Funds check inside a transfer | Never | Read under a row lock in the transfer's own transaction (ADR 0004) |
-| Idempotency answer | Never | Stored in the same transaction as the ledger entries (ADR 0003) |
+| Funds check inside a transfer | Never | Read under a row lock in the transfer's own transaction (ADR 0101) |
+| Idempotency answer | Never | Stored in the same transaction as the ledger entries (ADR 0011) |
 | Account data used when money moves | Never | Currency and limits are read under the row lock |
-| Transaction history pages | Yes, 30 seconds | Display only, already allowed to lag (replica, ADR 0005) |
+| Transaction history pages | Yes, 30 seconds | Display only, already allowed to lag (replica, ADR 0102) |
 
 - A kind that is not listed, or is listed as never, raises `NeverCache` on any read or
   write. Adding one is a reviewed code change with its reason next to it.

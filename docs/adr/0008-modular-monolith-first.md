@@ -1,6 +1,8 @@
-# ADR 0001: Modular monolith at launch
+# ADR 0008: Application architecture: modular monolith first
 
 Status: accepted · Checkpoint V1 · Course parts 8 and 10
+
+Course ADR-008 (file 0001 at tags v1 to v5).
 
 ## 1. What problem are we solving?
 Cedar Harbor Bank needs a first release that moves money correctly and that a

@@ -17,7 +17,7 @@ class ConfigError(RuntimeError):
 class Settings:
     database_url: str
     api_key: str
-    # Optional streaming replica. Only reads that tolerate staleness go there (ADR 0005).
+    # Optional streaming replica. Only reads that tolerate staleness go there (ADR 0102).
     replica_database_url: str | None = None
     # Optional shared cache (V3). Only data that may be a little stale goes there (ADR 0015).
     redis_url: str | None = None

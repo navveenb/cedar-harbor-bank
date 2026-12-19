@@ -37,7 +37,7 @@ Each tag has its own README, tests and Docker Compose file for that stage.
   returns the same answer; same key with a different body is rejected (422). The key, the
   ledger entries and the stored answer commit in **one database transaction**.
 - **Concurrency safety**: account rows are locked (`SELECT ... FOR UPDATE`, in id order)
-  before the funds check, so two simultaneous withdrawals cannot overdraw. See ADR 0004.
+  before the funds check, so two simultaneous withdrawals cannot overdraw. See ADR 0101.
 - **Money is integer cents** everywhere: `BIGINT` in the database, strict `int` in the API
   (`10.50` and `"1050"` are rejected).
 - **GET /accounts/{id}/balance** and **GET /accounts/{id}/transactions** (newest first,
@@ -52,10 +52,10 @@ Each tag has its own README, tests and Docker Compose file for that stage.
 
 - **Stateless app instances**: nothing that matters lives in process memory, so any
   instance can serve any request, including the retry of a request another instance
-  handled (ADR 0006). Each response names its instance in `X-Served-By`.
+  handled (ADR 0014). Each response names its instance in `X-Served-By`.
 - **nginx load balancer** in front of two app instances (`deploy/nginx/nginx.conf`).
 - **PostgreSQL streaming read replica** (`deploy/postgres/`), built with `pg_basebackup`.
-- **Read routing by consistency** (`app/db.py`, `app/reads.py`, ADR 0005):
+- **Read routing by consistency** (`app/db.py`, `app/reads.py`, ADR 0102):
   balances and every money decision read from the **primary**; transaction history may
   read from the **replica**, and falls back to the primary if the replica is unreachable.
   Each read response says where it came from in `X-Read-Source`.
@@ -447,12 +447,13 @@ deploy/postgres/    replication setup for the primary and the replica
 scripts/            dev_postgres.sh, dev_redis.sh, run_tests.sh, load.py,
                     perf_lab.py, wrong_balance_demo.py, payments_demo.py, saga_demo.py
 tests/              pytest suite
-docs/adr/           architecture decision records
+docs/adr/           architecture decision records, numbered like the course ADR register
+                    (repo-only decisions from 0101; map in docs/adr/README.md)
 docs/performance/   measured query plans
 ```
 
 Modules touch only their own tables and call each other through functions, so a later
-checkpoint can split them along these seams (ADR 0001). V5 did that once, for the rail
+checkpoint can split them along these seams (ADR 0008). V5 did that once, for the rail
 gateway (ADR 0017); `tests/test_architecture.py` keeps the seams honest.
 
 ## Security: what this demo does, and what a real bank would need
@@ -478,7 +479,7 @@ simulation (V8) arrive in later checkpoints. Only the rail gateway is a separate
 open banking consent flows and a v1 sunset plan are discussed in Part 17, not built. Balance snapshots are recorded as the next step
 for balance reads (ADR 0015) and not built. Partitioning is shown in the lab only. Holds
 exist in the ledger module and the seed data, but there is no HTTP endpoint for card
-authorisations yet. Replica lag is not measured or used for routing yet (see ADR 0005).
+authorisations yet. Replica lag is not measured or used for routing yet (see ADR 0102).
 Payment rails are mocks that settle instantly: ACH batches, cut-off times, late returns,
 card networks and settlement with the rail operator are not simulated (ADR 0016).
 

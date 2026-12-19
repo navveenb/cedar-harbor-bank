@@ -1,4 +1,4 @@
-"""Read routing (ADR 0005): balances from the primary, history may use the replica.
+"""Read routing (ADR 0102): balances from the primary, history may use the replica.
 
 These tests check the routing logic without replication: the "replica" here is
 the same database reached through a second pool. tests/test_replica.py repeats
