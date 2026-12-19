@@ -1,7 +1,8 @@
-# Checkpoint V4: two stateless app instances behind nginx, a PostgreSQL
+# Checkpoint V5: two stateless app instances behind nginx, a PostgreSQL
 # primary for writes and money decisions, a streaming read replica, a
-# shared Redis cache for transaction history pages only (ADR 0015), and a
-# payment worker that sends queued payments to the mock rail (ADR 0016).
+# shared Redis cache for transaction history pages only (ADR 0015), a
+# payment worker (ADR 0016), and the rail gateway: the one service split
+# out of the modular monolith, in front of a MOCK payment network (ADR 0017).
 #
 # Not tested in the course environment (no Docker daemon there); the same
 # setup runs without Docker through scripts/dev_postgres.sh and dev_redis.sh.
@@ -25,6 +26,7 @@ x-app: &app
     CHB_REPLICA_DATABASE_URL: *replica-url
     CHB_REDIS_URL: redis://redis:6379/0
     CHB_API_KEY: ${CHB_API_KEY:?set CHB_API_KEY in .env}
+    CHB_RAIL_WEBHOOK_SECRET: ${CHB_RAIL_WEBHOOK_SECRET:?set CHB_RAIL_WEBHOOK_SECRET in .env}
   depends_on:
     migrate:
       condition: service_completed_successfully
@@ -91,21 +93,45 @@ services:
     <<: *app
     hostname: app2
 
-  # Takes payment events from the outbox (PostgreSQL) and calls the MOCK rail,
-  # which runs inside this process at V4. Scale with: docker compose up --scale worker=3
-  # (SKIP LOCKED keeps workers off each other's events). Make the rail misbehave
-  # with the CHB_RAIL_* variables.
+  # Takes payment events from the outbox (PostgreSQL) and runs the payment saga,
+  # calling the rail gateway over HTTP (timeouts + circuit breaker). Scale with
+  # docker compose up --scale worker=3 (SKIP LOCKED keeps workers apart).
   worker:
     build: .
     command: ["python", "-m", "app.worker"]
     environment:
       CHB_DATABASE_URL: *primary-url
+      CHB_RAIL_GATEWAY_URL: http://rail-gateway:8100
+      CHB_RAIL_GATEWAY_KEY: ${CHB_RAIL_GATEWAY_KEY:?set CHB_RAIL_GATEWAY_KEY in .env}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      rail-gateway:
+        condition: service_healthy
+
+  # The extracted service (V5). Its data lives in its own schema, rail_gateway; in
+  # production it gets its own database. It reports outcomes to the bank's signed
+  # webhook through the load balancer. Make the MOCK network misbehave with the
+  # CHB_RAIL_* variables, or at runtime with PUT /v1/chaos (not exposed on the host).
+  rail-gateway:
+    build: .
+    command: ["uvicorn", "services.rail_gateway.app:create_gateway_app", "--factory",
+              "--host", "0.0.0.0", "--port", "8100", "--no-access-log"]
+    environment:
+      CHB_RAIL_DATABASE_URL: *primary-url
+      CHB_RAIL_GATEWAY_KEY: ${CHB_RAIL_GATEWAY_KEY:?set CHB_RAIL_GATEWAY_KEY in .env}
+      CHB_RAIL_WEBHOOK_SECRET: ${CHB_RAIL_WEBHOOK_SECRET:?set CHB_RAIL_WEBHOOK_SECRET in .env}
+      CHB_BANK_WEBHOOK_URL: http://lb
       CHB_RAIL_LATENCY_MS: ${CHB_RAIL_LATENCY_MS:-0}
       CHB_RAIL_FAILURE_RATE: ${CHB_RAIL_FAILURE_RATE:-0}
       CHB_RAIL_DUPLICATE_RATE: ${CHB_RAIL_DUPLICATE_RATE:-0}
     depends_on:
-      migrate:
-        condition: service_completed_successfully
+      db-primary:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/health')"]
+      interval: 5s
+      retries: 10
 
   lb:
     image: nginx:1.27-alpine

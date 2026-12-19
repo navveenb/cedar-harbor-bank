@@ -2,23 +2,27 @@
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import date
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, Path, Query, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, Header, Path, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
 from app import payments, reads, transfers
 from app.cache import Cache
 from app.db import PRIMARY, Database
-from app.errors import InvalidPeriod, MissingIdempotencyKey
+from app.errors import InvalidPeriod, MissingIdempotencyKey, WebhookRejected
 from app.observability import log_event
 from app.schemas import (
     ACCOUNT_ID_PATTERN, BalanceResponse, HistoryResponse, PaymentRequest, PaymentResponse,
     TransferRequest, TransferResponse,
 )
-from app.security import require_api_key
+from app.rails import RailEvent
+from app.security import require_api_key, valid_webhook_signature
 
 _VALID_IDEMPOTENCY_KEY = re.compile(r"^[\x21-\x7e]{1,255}$")  # printable ASCII, no spaces
 READ_SOURCE_HEADER = "X-Read-Source"
@@ -29,6 +33,23 @@ ClientId = Annotated[str, Depends(require_api_key)]
 
 health_router = APIRouter()
 api_router = APIRouter(dependencies=[Depends(require_api_key)])
+# Partner webhooks authenticate with a signature, not the client API key (V5).
+webhook_router = APIRouter()
+
+# Paths served without a version prefix are the V1-V4 contract: kept working,
+# marked deprecated, and pointing at their /v1 successor (V5, ADR 0017).
+VERSIONED_PREFIXES = ("/v1/", "/v2/", "/health", "/docs", "/openapi.json", "/redoc")
+
+
+def install_deprecation_headers(app: FastAPI) -> None:
+    @app.middleware("http")
+    async def deprecation_headers(request: Request, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        if not path.startswith(VERSIONED_PREFIXES):
+            response.headers["Deprecation"] = "true"
+            response.headers["Link"] = f'</v1{path}>; rel="successor-version"'
+        return response
 
 
 def _db(request: Request) -> Database:
@@ -66,7 +87,7 @@ def post_transfer(
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> JSONResponse:
     """Move money between two accounts, exactly once per Idempotency-Key."""
-    key = _require_idempotency_key(idempotency_key)
+    key = require_idempotency_key(idempotency_key)
     result = transfers.create_transfer(_db(request), client_id, key, body, cache=_cache(request))
     log_event("transfer", status=result.status_code, replayed=result.replayed,
               transfer_id=result.body.get("transfer_id"))
@@ -86,7 +107,7 @@ def post_payment(
     202 Accepted means the money is reserved and the payment is queued, not
     that it has arrived. Poll GET /payments/{id} for the outcome.
     """
-    key = _require_idempotency_key(idempotency_key)
+    key = require_idempotency_key(idempotency_key)
     result = payments.submit_payment(_db(request), client_id, key, body,
                                      request.app.state.settings.queue_max_depth)
     log_event("payment", status=result.status_code, replayed=result.replayed,
@@ -129,7 +150,37 @@ def get_transactions(
 
 
 
-def _require_idempotency_key(value: str | None) -> str:
+@webhook_router.post("/webhooks/payment-rail")
+async def rail_webhook(request: Request) -> JSONResponse:
+    """The rail gateway reports a payment outcome (V5). Signed, may arrive twice.
+
+    Answers fast: the event is only queued here; the worker applies it. A
+    duplicate is acknowledged with 200 too, otherwise the sender keeps retrying.
+    """
+    secret = request.app.state.settings.rail_webhook_secret
+    body = await request.body()
+    if not secret or not valid_webhook_signature(secret, body,
+                                                 request.headers.get("X-Rail-Signature")):
+        raise WebhookRejected("missing or invalid X-Rail-Signature")
+    try:
+        event = RailEvent(**_rail_event_fields(json.loads(body)))
+    except (ValueError, TypeError, ValidationError):
+        return JSONResponse({"error": {"code": "invalid_event", "message": "malformed event"}},
+                            status_code=400)
+    accepted = await run_in_threadpool(payments.receive_rail_event, _db(request), event)
+    return JSONResponse({"accepted": accepted, "duplicate": not accepted})
+
+
+def _rail_event_fields(data: dict) -> dict:
+    fields = ("event_id", "payment_ref", "rail_reference", "outcome", "reason")
+    if not isinstance(data, dict) or not all(isinstance(data.get(f, ""), str) for f in fields):
+        raise ValueError("malformed")
+    if data.get("outcome") not in ("settled", "rejected"):
+        raise ValueError("unknown outcome")
+    return {f: data.get(f, "") for f in fields}
+
+
+def require_idempotency_key(value: str | None) -> str:
     if value is None or not _VALID_IDEMPOTENCY_KEY.match(value):
         raise MissingIdempotencyKey(
             "an Idempotency-Key header (1-255 printable characters) is required"

@@ -89,6 +89,17 @@ CREATE TABLE IF NOT EXISTS payments (
     updated_at           TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- V5 (Part 17): the payment saga's log, one line per step or attempt. Append-only.
+CREATE TABLE IF NOT EXISTS payment_saga_steps (
+    id          BIGSERIAL PRIMARY KEY,
+    payment_id  BIGINT NOT NULL REFERENCES payments (id),
+    step        TEXT NOT NULL,
+    outcome     TEXT NOT NULL,
+    detail      TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS payment_saga_steps_by_payment ON payment_saga_steps (payment_id, id);
+
 -- Transactional outbox, also used as the work queue (app/outbox.py, ADR 0016).
 CREATE TABLE IF NOT EXISTS outbox_events (
     id               BIGSERIAL PRIMARY KEY,

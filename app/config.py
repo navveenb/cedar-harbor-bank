@@ -23,6 +23,8 @@ class Settings:
     redis_url: str | None = None
     # Backpressure (V4): above this many waiting payment events, new payments get 503.
     queue_max_depth: int = 1_000
+    # V5: shared secret the rail gateway signs its webhooks with (HMAC-SHA256).
+    rail_webhook_secret: str | None = None
     client_id: str = "demo-client"
     db_pool_size: int = 10
     log_level: str = "INFO"
@@ -38,6 +40,7 @@ class Settings:
             replica_database_url=os.environ.get("CHB_REPLICA_DATABASE_URL", "").strip() or None,
             redis_url=os.environ.get("CHB_REDIS_URL", "").strip() or None,
             queue_max_depth=int(os.environ.get("CHB_QUEUE_MAX_DEPTH", "1000")),
+            rail_webhook_secret=os.environ.get("CHB_RAIL_WEBHOOK_SECRET") or None,
             client_id=os.environ.get("CHB_CLIENT_ID", "demo-client"),
             db_pool_size=int(os.environ.get("CHB_DB_POOL_SIZE", "10")),
             log_level=os.environ.get("CHB_LOG_LEVEL", "INFO").upper(),

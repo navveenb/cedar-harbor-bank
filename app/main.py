@@ -7,7 +7,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from app.api import api_router, health_router
+from app import api_v2
+from app.api import api_router, health_router, install_deprecation_headers, webhook_router
 from app.cache import build_cache
 from app.config import Settings
 from app.db import Database
@@ -43,14 +44,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(
         title="Cedar Harbor Bank (educational simulator)",
         description="Synthetic data and mock integrations only. Not a real bank.",
-        version="v4",
+        version="v5",
         lifespan=lifespan,
     )
     app.state.settings = settings
+    install_deprecation_headers(app)
     install_request_context(app)
     app.add_exception_handler(BankError, _bank_error_handler)
     app.include_router(health_router)
-    app.include_router(api_router)
+    # V5: versioned API. /v1 is the V1-V4 contract, frozen; /v2 changes payments.
+    app.include_router(api_router, prefix="/v1")
+    app.include_router(webhook_router, prefix="/v1")
+    app.include_router(api_v2.router, prefix="/v2")
+    # The same v1 routes without a prefix, so existing clients keep working;
+    # deprecated, with a Link header to their /v1 successor.
+    app.include_router(api_router, deprecated=True)
     return app
 
 

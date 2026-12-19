@@ -65,6 +65,11 @@ class QueueBusy(BankError):
     headers = {"Retry-After": "5"}
 
 
+class WebhookRejected(BankError):
+    code = "webhook_rejected"
+    status_code = 401
+
+
 class InvalidPeriod(BankError):
     code = "invalid_period"
     status_code = 422

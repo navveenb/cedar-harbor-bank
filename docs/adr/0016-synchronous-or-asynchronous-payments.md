@@ -28,7 +28,8 @@ segment: *"A payment event arrives twice."*
 - The outbox plus a dedicated broker (Kafka, SQS, RabbitMQ, Redis Streams) fed by a relay.
 
 ## 4. Why did we choose this approach?
-The flow (`app/payments.py`, `app/outbox.py`, `app/worker.py`, `app/rails.py`):
+The flow (`app/payments.py`, `app/outbox.py`, `app/worker.py`, `app/rails.py`; from V5 the
+consumers live in `app/payment_saga.py`):
 
 ```
 POST /payments ──one DB transaction──> idempotency key + ledger HOLD + payments row + outbox event
@@ -87,6 +88,6 @@ worker ── applies outcome once: settled -> capture hold | rejected -> releas
 - Calls to the rail need their own failure handling (timeouts, a circuit breaker) or their
   own team: extract the rail adapter into a service (V5, Part 17, ADR 0017).
 
-**Exercise.** In `app/payments.py`, delete the `consume_once` check from
-`apply_rail_outcome` and the status check after it. Which test still protects the customer,
+**Exercise.** In `app/payments.py` (from V5: `app/payment_saga.py`), delete the
+`consume_once` check from `apply_rail_outcome` and the status check after it. Which test still protects the customer,
 and why is relying on that last line of defence alone a bad idea?

@@ -8,6 +8,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
+COPY services ./services
 COPY scripts ./scripts
 
 # Do not run as root inside the container.

@@ -1,4 +1,9 @@
-"""Payment rails: what the bank expects from one, and a mock to practise against.
+"""Payment rails: what the bank expects from one, and an in-process mock.
+
+V5: the deployed bank reaches the rails through the rail gateway service
+(services/rail_gateway) with app/rail_client.py. The in-process MockRail
+below stays as a fast fake for tests, demos and single-process runs; both
+offer the same two calls, submit() and status().
 
 **Everything here is simulated.** No real ACH operator, RTP network or FedNow
 service is involved, and the payees are synthetic ids like ``ben_landlord``.
@@ -48,6 +53,18 @@ class RailUnavailable(Exception):
 
     The instruction was not accepted, so trying again later is safe.
     """
+
+
+class RailOutcomeUnknown(Exception):
+    """We sent the instruction but got no answer (timeout, dropped connection).
+
+    The rail may or may not have accepted it. Never treat this as a failure and
+    release the money: ask the rail (status) first. V5, ADR 0017.
+    """
+
+
+class RailRequestInvalid(Exception):
+    """The rail refused the instruction itself (a 4xx): retrying will not help."""
 
 
 @dataclass(frozen=True)
@@ -133,3 +150,14 @@ class MockRail:
         if self._rng.random() < self.behaviour.duplicate_rate:
             self._deliver(event)
         return RailAck(rail_reference)
+
+    def status(self, payment_ref: str) -> RailEvent | None:
+        """What the rail knows about an instruction; None if it never arrived."""
+        with psycopg.connect(self._conninfo, autocommit=True) as conn:
+            row = conn.execute(
+                "SELECT rail_reference, outcome, reason FROM mock_rail_payments"
+                " WHERE payment_ref = %s", (payment_ref,)).fetchone()
+        if row is None:
+            return None
+        rail_reference, outcome, reason = row
+        return RailEvent(f"{rail_reference}-outcome", payment_ref, rail_reference, outcome, reason)

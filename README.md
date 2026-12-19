@@ -16,7 +16,7 @@ of the course, so you can see exactly what changed and why.
 | `v2` | Horizontal scaling: stateless instances, load balancer, read replica | 14 | Done |
 | `v3` | Caching and database optimisation | 15 | Done |
 | `v4` | Asynchronous payments | 16 | Done |
-| `v5` | Service extraction | 17 | Planned |
+| `v5` | Service extraction | 17 | Done |
 | `v6` | AI integration | 19 to 23 | Planned |
 | `v7` | Resilience and observability | 26, 31 | Planned |
 | `v8` | Production-readiness simulation | 32 | Planned |
@@ -174,6 +174,81 @@ python3 -m app.cli queue                                            # {"pending"
 
 Stop the background processes with `kill %1 %2` (or by their process ids).
 
+## What V5 adds (Part 17: services, APIs and teams)
+
+One service split out of the modular monolith, along the clearest boundary, with the rules
+every call across a network needs. ADR 0017.
+
+- **The rail gateway** (`services/rail_gateway/`): the payment rail adapter as its own
+  service, process and data (schema `rail_gateway`; its own database in production), in
+  front of a MOCK payment network. API `POST /v1/rail-payments` (idempotent on
+  `payment_ref`), `GET /v1/rail-payments/{ref}`, `PUT /v1/chaos` (simulator only: latency,
+  failures, duplicate or lost webhooks), `GET /health`. It imports nothing from `app/`.
+- **Everything else stays a modular monolith**, the ledger above all: splitting it would
+  put a network hop inside every money decision.
+- **Timeouts, error meaning and a circuit breaker** around the call
+  (`app/rail_client.py`, `app/circuit_breaker.py`): connection refused or 503 means "not
+  accepted, retry"; a read timeout means "outcome unknown, ask first"; 5 failures in a row
+  open the breaker for 10 s, then one trial call.
+- **The payment saga** (`app/payment_saga.py`): reserve funds → send to rail → settle, or
+  **compensate** by releasing the hold on a definite rejection. Never compensate on a
+  timeout: ask the gateway, then carry on or resend safely. Every step is logged in
+  `payment_saga_steps` (`python -m app.cli payment-log ID`). `reconcile` finds payments
+  whose outcome webhook was lost; the worker runs it every 30 s.
+- **Signed webhooks**: `POST /v1/webhooks/payment-rail`, HMAC-SHA256 in `X-Rail-Signature`
+  (`CHB_RAIL_WEBHOOK_SECRET`); duplicates are acknowledged and dropped.
+- **Versioned API**: every V1 to V4 route is now also under `/v1` (frozen contract);
+  **`/v2/payments`** takes money as `{"value_cents": ..., "currency": "USD"}`, a `payee`
+  object, returns string ids (`pay_123`) and the saga steps. Unversioned paths still work
+  and carry `Deprecation: true` and a `Link` to their `/v1` successor.
+- **Architecture tests** (`tests/test_architecture.py`): only `app/ledger.py` writes ledger
+  tables (course ADR-006); the gateway never imports the bank; the bank never reads the
+  gateway's tables.
+- The worker uses the gateway when `CHB_RAIL_GATEWAY_URL` is set, otherwise the V4
+  in-process mock rail (kept as a fast fake for tests and demos).
+
+What it costs: a second deployable with its own keys and secrets, network failures that
+did not exist inside one process, payments visibly "in between" while a saga runs, and two
+API versions to maintain. Calls use HTTP and JSON, not the gRPC that course ADR-007 named
+for internal calls, because the repo adds no packages (see ADR 0017).
+
+### Try it (V5)
+
+```bash
+bash scripts/dev_postgres.sh start
+export CHB_DATABASE_URL="$(bash scripts/dev_postgres.sh url)"
+python3 -m app.cli migrate
+
+python3 -m scripts.saga_demo     # starts both services, six scenes, stops them (about 10 s)
+```
+
+Or by hand, in four terminals (each with `CHB_DATABASE_URL` exported):
+
+```bash
+# 1. the rail gateway (MOCK network)
+CHB_RAIL_DATABASE_URL=$CHB_DATABASE_URL CHB_RAIL_GATEWAY_KEY=gateway-key-change-me \
+CHB_RAIL_WEBHOOK_SECRET=webhook-secret-change-me CHB_BANK_WEBHOOK_URL=http://127.0.0.1:8000 \
+  uvicorn services.rail_gateway.app:create_gateway_app --factory --port 8100
+# 2. the bank
+CHB_API_KEY=pick-a-long-random-string CHB_RAIL_WEBHOOK_SECRET=webhook-secret-change-me \
+  uvicorn app.main:create_app --factory --port 8000 --no-access-log
+# 3. the worker, using the gateway
+CHB_RAIL_GATEWAY_URL=http://127.0.0.1:8100 CHB_RAIL_GATEWAY_KEY=gateway-key-change-me \
+  python3 -m app.worker
+# 4. a v2 payment, then its saga log
+python3 -m app.cli seed --customers 10
+curl -s -X POST localhost:8000/v2/payments -H "X-API-Key: pick-a-long-random-string" \
+  -H "Idempotency-Key: v2-rent" -H "Content-Type: application/json" \
+  -d '{"from_account_id":"acc_000001","amount":{"value_cents":50000,"currency":"USD"},"payee":{"beneficiary_id":"ben_landlord","rail":"rtp"}}'
+curl -s -H "X-API-Key: pick-a-long-random-string" localhost:8000/v2/payments/pay_1
+curl -s -X PUT localhost:8100/v1/chaos -H "X-Service-Key: gateway-key-change-me" \
+  -H "Content-Type: application/json" -d '{"latency_ms": 3000}'   # now watch a timeout resolve
+curl -s -D - -o /dev/null -H "X-API-Key: pick-a-long-random-string" \
+  localhost:8000/accounts/acc_000001/balance | grep -i -E "deprecation|link"
+```
+
+Stop each process with Ctrl+C.
+
 ## Run it locally (no Docker)
 
 Needs Python 3.11+ and PostgreSQL 14+ binaries (`initdb`, `pg_ctl`) on the machine.
@@ -248,9 +323,11 @@ This starts:
       app1              app2          stateless; any instance serves any request
         |  \          /  |
         |   +-- history pages (30 s) ---> redis (shared cache, V3)
-        |   writes, balances  ---> db-primary
-        |                              | streaming replication
-        +-- history reads --------> db-replica
+        |   writes, balances  ---> db-primary <--- worker (V4: outbox, saga V5)
+        |                              |              | HTTP, timeouts, breaker
+        +-- history reads --------> db-replica        v
+                                                 rail-gateway (V5, MOCK network)
+                                                 signed webhooks back to lb
 ```
 
 plus a one-off `migrate` job (schema + synthetic customers on the primary). The API is on
@@ -291,6 +368,13 @@ read `CHB_TEST_REPLICA_URL` and are skipped without it. Tests that need Redis st
 | `tests/test_perf_lab.py` | V3: the new index removes discarded rows; partition pruning for statements but not balances; the lab never touches the real ledger |
 | `tests/test_payments_async.py` | V4: hold + payment + event in one transaction (and nothing when the event write fails); idempotent submit; settle and reject; a duplicating rail; the same event delivered twice; out-of-order outcomes; retries with backoff; dead letters and replay; poison events; backpressure; a worker dying mid-payment; a chaos run that keeps every invariant; the demo |
 | `tests/test_outbox.py` | V4: four workers in parallel claim 200 events with none taken twice; leases; bounded queue depth; backoff ceilings and jitter; unknown topics |
+| `tests/test_payment_saga.py` | V5: the saga through the real HTTP client and the gateway (in process): settle, compensate on rejection, duplicate webhooks, a timeout after and before the rail got it, the breaker opening with money still reserved, lost webhooks and reconciliation, webhook signatures |
+| `tests/test_rail_gateway.py` | V5: the extracted service alone: service key, idempotency, signed outcomes, rejections, status, chaos |
+| `tests/test_rail_client.py` | V5: each network failure mapped to "not accepted", "unknown" or "invalid"; the breaker stops calls |
+| `tests/test_circuit_breaker.py` | V5: closed, open, half-open with one trial, with a fake clock |
+| `tests/test_api_versions.py` | V5: v1 contract frozen, deprecation headers, v2 shape, one payment readable through both versions, one idempotency key across versions |
+| `tests/test_architecture.py` | V5: only the ledger module writes ledger tables; the gateway and the bank do not reach into each other |
+| `tests/test_services_e2e.py` | V5: the bank and the gateway as real processes over real HTTP (runs `scripts/saga_demo.py`) |
 
 Exercises:
 
@@ -304,9 +388,13 @@ Exercises:
   read which customer harm each failing test describes.
 - (V3) In `app/ledger.py`, change the history `ORDER BY` back to `e.id DESC` and run
   `python3 -m scripts.perf_lab`. Which plan changes, and why?
-- (V4) In `app/payments.py`, remove `consume_once` and the status check from
-  `apply_rail_outcome`, then run `bash scripts/run_tests.sh tests/test_payments_async.py`.
+- (V4) In `app/payment_saga.py` (at V4: `app/payments.py`), remove `consume_once` and the
+  status check from `apply_rail_outcome`, then run
+  `bash scripts/run_tests.sh tests/test_payments_async.py`.
   What still stops a double capture, and what goes wrong instead?
+- (V5) In `app/payment_saga.py`, release the hold when `RailOutcomeUnknown` is raised.
+  Run `bash scripts/run_tests.sh tests/test_payment_saga.py`: what happens to the bank's
+  books when the rail had in fact paid?
 
 ## Load test
 
@@ -341,30 +429,37 @@ app/
   payments.py       payments over a rail: submit, send, apply the outcome (V4)
   outbox.py         transactional outbox used as the queue; retries, dead letters
   worker.py         the payment worker process (python -m app.worker)
-  rails.py          what a payment rail looks like, and the MOCK rail
+  rails.py          what a payment rail looks like, and the in-process MOCK rail
+  payment_saga.py   the payment saga: send, settle or compensate, reconcile (V5)
+  rail_client.py    HTTP client for the rail gateway: timeouts, error meaning (V5)
+  circuit_breaker.py  closed / open / half-open (V5)
+  api_v2.py         /v2 payments: amount with currency, saga steps (V5)
   redis_client.py   a tiny Redis client: just enough RESP for the cache
   api.py            HTTP routes
   schemas.py        request/response models and validation
   security.py       demo API key check
   observability.py  JSON logs, request ids, safe error answers
   errors.py         domain errors and their HTTP codes
-  cli.py            migrate, seed, queue, dead-letters, replay-dead-letter
+  cli.py            migrate, seed, queue, dead-letters, replay-dead-letter, payment-log
+services/rail_gateway/  the extracted rail gateway service and its MOCK network (V5)
 deploy/nginx/       load balancer configuration
 deploy/postgres/    replication setup for the primary and the replica
 scripts/            dev_postgres.sh, dev_redis.sh, run_tests.sh, load.py,
-                    perf_lab.py, wrong_balance_demo.py, payments_demo.py
+                    perf_lab.py, wrong_balance_demo.py, payments_demo.py, saga_demo.py
 tests/              pytest suite
 docs/adr/           architecture decision records
 docs/performance/   measured query plans
 ```
 
 Modules touch only their own tables and call each other through functions, so a later
-checkpoint can split them along these seams (ADR 0001).
+checkpoint can split them along these seams (ADR 0001). V5 did that once, for the rail
+gateway (ADR 0017); `tests/test_architecture.py` keeps the seams honest.
 
 ## Security: what this demo does, and what a real bank would need
 
 | This demo | A production bank would need instead |
 |---|---|
+| One shared service key between the bank and the rail gateway (`X-Service-Key`); webhooks signed with one shared HMAC secret, no timestamp | mTLS or signed short-lived tokens per service; webhook signatures that include a timestamp and are rejected when old; key rotation |
 | One shared API key in `X-API-Key` | Customer sign-in with OAuth 2.0 / OpenID Connect, MFA and step-up authentication for payments; mTLS or signed tokens between services; per-customer authorisation on every account |
 | Secrets in environment variables | A secrets manager or HSM/KMS, rotation, short-lived database credentials |
 | One database user with full rights | Least-privilege roles (the app role has no UPDATE/DELETE on ledger tables at all), separate migration role |
@@ -378,8 +473,9 @@ FFIEC guidance, NYDFS Part 500). None of them is implemented here.
 
 ## Not built yet (by design)
 
-Separate services (V5), AI features (V6), resilience and observability dashboards (V7)
-and the production-readiness simulation (V8) arrive in later checkpoints. Balance snapshots are recorded as the next step
+AI features (V6), resilience and observability dashboards (V7) and the production-readiness
+simulation (V8) arrive in later checkpoints. Only the rail gateway is a separate service;
+open banking consent flows and a v1 sunset plan are discussed in Part 17, not built. Balance snapshots are recorded as the next step
 for balance reads (ADR 0015) and not built. Partitioning is shown in the lab only. Holds
 exist in the ledger module and the seed data, but there is no HTTP endpoint for card
 authorisations yet. Replica lag is not measured or used for routing yet (see ADR 0005).

@@ -5,6 +5,7 @@
     python -m app.cli queue                    # outbox: pending, done, dead (V4)
     python -m app.cli dead-letters [--all]     # inspect events that gave up (V4)
     python -m app.cli replay-dead-letter ID    # put one back in the queue (V4)
+    python -m app.cli payment-log ID           # a payment's saga steps (V5)
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ import random
 import psycopg
 from psycopg.rows import dict_row
 
-from app import accounts, ledger, outbox
+from app import accounts, ledger, outbox, payments
 from app.db import apply_schema
 
 FIRST_NAMES = ["Avery", "Jordan", "Riley", "Casey", "Morgan", "Quinn", "Rowan", "Sage",
@@ -71,6 +72,8 @@ def main() -> None:
     dead_parser.add_argument("--all", action="store_true", help="include replayed ones")
     replay_parser = sub.add_parser("replay-dead-letter", help="send one back to the queue")
     replay_parser.add_argument("id", type=int)
+    log_parser = sub.add_parser("payment-log", help="show a payment's saga steps")
+    log_parser.add_argument("id", type=int)
     args = parser.parse_args()
 
     conninfo = os.environ["CHB_DATABASE_URL"]
@@ -85,7 +88,7 @@ def main() -> None:
 
 
 def _ops_command(conn: psycopg.Connection, args: argparse.Namespace) -> None:
-    """Operator commands for the payment queue (V4)."""
+    """Operator commands for the payment queue (V4) and the payment saga (V5)."""
     if args.command == "queue":
         print(json.dumps(outbox.queue_stats(conn)))
     elif args.command == "dead-letters":
@@ -93,6 +96,15 @@ def _ops_command(conn: psycopg.Connection, args: argparse.Namespace) -> None:
         for row in rows:
             print(json.dumps(row, default=str))
         print(f"{len(rows)} dead letter(s)")
+    elif args.command == "payment-log":
+        try:
+            payment = payments.load(conn, args.id)
+        except payments.PaymentNotFound as exc:
+            raise SystemExit(str(exc)) from None
+        print(f"pay_{payment.id}: {payment.status} {payment.amount_cents} cents via {payment.rail}")
+        for step in payments.saga_steps(conn, args.id):
+            print(f"  {step['created_at']:%H:%M:%S.%f}  {step['step']:<26}{step['outcome']:<16}"
+                  f"{step['detail']}")
     elif outbox.replay(conn, args.id):
         print(f"dead letter {args.id} is back in the queue")
     else:

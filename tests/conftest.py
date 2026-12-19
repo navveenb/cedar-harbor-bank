@@ -24,6 +24,8 @@ from app.db import Database, apply_schema
 from app.main import create_app
 
 API_KEY = "test-api-key-not-a-secret"
+GATEWAY_KEY = "test-gateway-key-not-a-secret"
+WEBHOOK_SECRET = "test-webhook-secret-not-a-secret"
 
 
 @pytest.fixture(scope="session")
@@ -144,6 +146,25 @@ def make_account(db: Database):
         return account_id
 
     return _make
+
+
+@pytest.fixture
+def gateway_for(clean_db: str):
+    """Factory: gateway_for(deliver) gives a TestClient for the rail gateway service.
+
+    ``deliver(body, headers)`` receives each outcome webhook. The gateway's own
+    schema is dropped first, like the bank's public schema in clean_db.
+    """
+    from services.rail_gateway.app import GatewaySettings, create_gateway_app
+
+    with psycopg.connect(clean_db, autocommit=True) as conn:
+        conn.execute("DROP SCHEMA IF EXISTS rail_gateway CASCADE")
+    with ExitStack() as stack:
+        def _make(deliver) -> TestClient:
+            settings = GatewaySettings(clean_db, GATEWAY_KEY, WEBHOOK_SECRET)
+            app = create_gateway_app(settings, deliver=deliver)
+            return stack.enter_context(TestClient(app, headers={"X-Service-Key": GATEWAY_KEY}))
+        yield _make
 
 
 def available(db: Database, account_id: str) -> int:

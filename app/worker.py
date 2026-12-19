@@ -7,6 +7,15 @@ Settings (environment variables, all optional):
     CHB_WORKER_ID            name in logs and in outbox_events.locked_by
     CHB_WORKER_BATCH         events claimed per round (default 10)
     CHB_WORKER_MAX_ATTEMPTS  deliveries before an event is dead-lettered (default 6)
+
+    Which rail (V5): with CHB_RAIL_GATEWAY_URL set, the worker calls the rail
+    gateway service over HTTP (timeouts + circuit breaker) and reconciles
+    payments stuck in "sent" every 30 s:
+    CHB_RAIL_GATEWAY_URL     e.g. http://127.0.0.1:8100
+    CHB_RAIL_GATEWAY_KEY     the gateway's service key
+    CHB_RAIL_READ_TIMEOUT_S  read timeout for gateway calls (default 2)
+
+    Without it, the V4 in-process mock rail runs inside the worker:
     CHB_RAIL_LATENCY_MS      make the mock rail slow
     CHB_RAIL_FAILURE_RATE    share of rail calls that fail (0.0 to 1.0)
     CHB_RAIL_DUPLICATE_RATE  share of rail outcomes delivered twice (0.0 to 1.0)
@@ -25,12 +34,14 @@ import random
 import signal
 import socket
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Callable
 
-from app import outbox, payments
+from app import outbox, payment_saga, payments
 from app.db import Database
 from app.observability import configure_logging, log_event
+from app.rail_client import HttpRailClient
 from app.rails import MockRail, RailBehaviour
 
 Handler = Callable[[outbox.Event], None]
@@ -47,6 +58,9 @@ class Worker:
     base_delay_s: float = 0.5
     max_delay_s: float = 60.0
     rng: random.Random = field(default_factory=random.Random)
+    # Optional housekeeping, run every periodic_every_s by run_forever (V5: reconcile).
+    periodic: Callable[[], object] | None = None
+    periodic_every_s: float = 30.0
 
     def run_once(self) -> int:
         """Claim one batch and process it. Returns how many events were claimed."""
@@ -67,8 +81,12 @@ class Worker:
         return total
 
     def run_forever(self, stop: threading.Event, idle_sleep_s: float = 0.5) -> None:
+        next_periodic = time.monotonic() + self.periodic_every_s
         while not stop.is_set():
             try:
+                if self.periodic and time.monotonic() >= next_periodic:
+                    next_periodic = time.monotonic() + self.periodic_every_s
+                    self.periodic()
                 if self.run_once() == 0:
                     stop.wait(idle_sleep_s)
             except Exception as exc:  # noqa: BLE001 - e.g. database restarting: wait and retry
@@ -107,10 +125,10 @@ class Worker:
 
 
 def payment_handlers(db: Database, rail) -> dict[str, Handler]:
-    """Which consumer handles which topic."""
+    """Which consumer handles which topic: the steps of the payment saga."""
     return {
-        payments.SUBMITTED_TOPIC: lambda event: payments.send_to_rail(db, rail, event),
-        payments.RAIL_OUTCOME_TOPIC: lambda event: payments.apply_rail_outcome(db, event),
+        payments.SUBMITTED_TOPIC: lambda event: payment_saga.send_to_rail(db, rail, event),
+        payments.RAIL_OUTCOME_TOPIC: lambda event: payment_saga.apply_rail_outcome(db, event),
     }
 
 
@@ -125,20 +143,28 @@ def main() -> None:
     configure_logging(os.environ.get("CHB_LOG_LEVEL", "INFO").upper(),
                       os.environ.get("CHB_WORKER_ID", "worker"))
     db = Database(conninfo, pool_size=4)
-    behaviour = RailBehaviour(
-        latency_s=float(os.environ.get("CHB_RAIL_LATENCY_MS", "0")) / 1000,
-        failure_rate=float(os.environ.get("CHB_RAIL_FAILURE_RATE", "0")),
-        duplicate_rate=float(os.environ.get("CHB_RAIL_DUPLICATE_RATE", "0")),
-    )
-    rail = build_mock_rail(db, conninfo, behaviour)
+    gateway_url = os.environ.get("CHB_RAIL_GATEWAY_URL")
+    if gateway_url:  # V5: the rail gateway service
+        rail = HttpRailClient(gateway_url, os.environ["CHB_RAIL_GATEWAY_KEY"],
+                              read_timeout_s=float(os.environ.get("CHB_RAIL_READ_TIMEOUT_S", "2")))
+        rail_name = f"gateway {gateway_url}"
+    else:  # V4: the in-process mock
+        behaviour = RailBehaviour(
+            latency_s=float(os.environ.get("CHB_RAIL_LATENCY_MS", "0")) / 1000,
+            failure_rate=float(os.environ.get("CHB_RAIL_FAILURE_RATE", "0")),
+            duplicate_rate=float(os.environ.get("CHB_RAIL_DUPLICATE_RATE", "0")),
+        )
+        rail = build_mock_rail(db, conninfo, behaviour)
+        rail_name = f"in-process mock {behaviour}"
     worker = Worker(db, payment_handlers(db, rail),
                     worker_id=os.environ.get("CHB_WORKER_ID") or f"worker-{os.getpid()}",
                     batch_size=int(os.environ.get("CHB_WORKER_BATCH", "10")),
-                    max_attempts=int(os.environ.get("CHB_WORKER_MAX_ATTEMPTS", "6")))
+                    max_attempts=int(os.environ.get("CHB_WORKER_MAX_ATTEMPTS", "6")),
+                    periodic=lambda: payment_saga.reconcile(db, rail, older_than_s=60))
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
-    log_event("worker started", worker=worker.worker_id, rail=str(behaviour))
+    log_event("worker started", worker=worker.worker_id, rail=rail_name)
     worker.run_forever(stop)
     db.close()
     log_event("worker stopped", worker=worker.worker_id)
