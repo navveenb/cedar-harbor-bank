@@ -42,11 +42,21 @@ class Settings:
     traces_path: str | None = None
     ops_stuck_after_s: float = 900.0          # a payment pending longer is "stuck"
     ops_duplicate_window_s: float = 600.0     # same payment twice within this: flagged
+    # V8 (Part 32): the release this instance runs (X-Release header, /health), and
+    # SIMULATED bugs a bad release can carry, for the canary and failure demos only:
+    # "history_errors" (history answers 500), "transfer_double_amount" (a transfer
+    # moves twice the amount it confirms). Never set in normal runs.
+    release: str = "v8"
+    release_faults: str = ""
     client_id: str = "demo-client"
     db_pool_size: int = 10
     log_level: str = "INFO"
     # Shown in logs and the X-Served-By header, so you can watch the load balancer.
     instance_name: str = field(default_factory=socket.gethostname)
+
+    def faults(self) -> frozenset[str]:
+        """V8: the simulated release bugs switched on (CHB_RELEASE_FAULTS)."""
+        return frozenset(part.strip() for part in self.release_faults.split(",") if part.strip())
 
     def region_urls(self) -> dict[str, str]:
         """{"east": url, "west": url} from CHB_REGION_DATABASE_URLS; empty for one region."""
@@ -74,6 +84,8 @@ class Settings:
             traces_path=os.environ.get("CHB_TRACES_PATH") or None,
             ops_stuck_after_s=float(os.environ.get("CHB_OPS_STUCK_AFTER_S", "900")),
             ops_duplicate_window_s=float(os.environ.get("CHB_OPS_DUPLICATE_WINDOW_S", "600")),
+            release=os.environ.get("CHB_RELEASE", "v8"),
+            release_faults=os.environ.get("CHB_RELEASE_FAULTS", ""),
             client_id=os.environ.get("CHB_CLIENT_ID", "demo-client"),
             db_pool_size=int(os.environ.get("CHB_DB_POOL_SIZE", "10")),
             log_level=os.environ.get("CHB_LOG_LEVEL", "INFO").upper(),

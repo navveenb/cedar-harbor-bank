@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS ledger_transactions (
     id                      BIGSERIAL PRIMARY KEY,
     kind                    TEXT NOT NULL CHECK (kind IN (
                                 'deposit', 'transfer', 'hold', 'hold_capture',
-                                'hold_release', 'reversal')),
+                                'hold_release', 'reversal', 'interest')),  -- V8: interest
     description             TEXT NOT NULL DEFAULT '',
     -- The hold being captured or released, or the transaction being reversed.
     related_transaction_id  BIGINT REFERENCES ledger_transactions (id),
@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS ledger_transactions (
 );
 
 -- A hold is resolved at most once, and a transaction is reversed at most once.
+-- migration-safety: reviewed (V1: created with the table, before any rows existed)
 CREATE UNIQUE INDEX IF NOT EXISTS ledger_transactions_one_resolution
     ON ledger_transactions (related_transaction_id)
     WHERE kind IN ('hold_capture', 'hold_release', 'reversal');
@@ -53,6 +54,7 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- migration-safety: reviewed (V1: created with the table, before any rows existed)
 CREATE INDEX IF NOT EXISTS ledger_entries_by_transaction
     ON ledger_entries (transaction_id);
 
@@ -64,6 +66,7 @@ CREATE INDEX IF NOT EXISTS ledger_entries_by_transaction
 -- updates this index, and it takes disk and memory.
 -- On a large live table, build it with CREATE INDEX CONCURRENTLY instead
 -- (that cannot run inside this multi-statement script; see Part 18).
+-- migration-safety: reviewed (V3: simulator tables are small; a live bank uses CONCURRENTLY)
 CREATE INDEX IF NOT EXISTS ledger_entries_account_created
     ON ledger_entries (account_id, created_at DESC, id DESC);
 -- V2's history index (account_id, id DESC) is now covered by the one above
@@ -98,6 +101,7 @@ CREATE TABLE IF NOT EXISTS payment_saga_steps (
     detail      TEXT NOT NULL DEFAULT '',
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- migration-safety: reviewed (V5: created with its new table)
 CREATE INDEX IF NOT EXISTS payment_saga_steps_by_payment ON payment_saga_steps (payment_id, id);
 
 -- Transactional outbox, also used as the work queue (app/outbox.py, ADR 0016).
@@ -118,6 +122,7 @@ CREATE TABLE IF NOT EXISTS outbox_events (
     processed_at     TIMESTAMPTZ
 );
 -- Workers look only at waiting rows; the partial index stays small as done rows pile up.
+-- migration-safety: reviewed (V4: created with its new table)
 CREATE INDEX IF NOT EXISTS outbox_events_ready
     ON outbox_events (next_attempt_at, id) WHERE status = 'pending';
 
@@ -254,6 +259,7 @@ CREATE TABLE IF NOT EXISTS ai_calls (
     ref            TEXT NOT NULL DEFAULT '',
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- migration-safety: reviewed (V6: created with its new table)
 CREATE INDEX IF NOT EXISTS ai_calls_by_use_case ON ai_calls (use_case, created_at);
 
 -- Part 20: fraud. Batch features (a nightly job in a real bank), with their age.
@@ -488,6 +494,58 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+-- =====================================================================
+-- V8 (Parts 28 and 32): daily interest on savings accounts.
+-- =====================================================================
+
+-- A new kind of ledger transaction, "interest". New databases get it from the
+-- CREATE TABLE above. An existing database still has the old CHECK, so it is
+-- replaced the safe way (expand and contract, ADR 0018): add the new
+-- constraint NOT VALID (no table scan under a heavy lock), then VALIDATE it
+-- (scans without blocking writes). Runs once: skipped when already done.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conname = 'ledger_transactions_kind_check'
+                      AND pg_get_constraintdef(oid) LIKE '%interest%') THEN
+        ALTER TABLE ledger_transactions DROP CONSTRAINT IF EXISTS ledger_transactions_kind_check;
+        ALTER TABLE ledger_transactions ADD CONSTRAINT ledger_transactions_kind_check
+            CHECK (kind IN ('deposit', 'transfer', 'hold', 'hold_capture', 'hold_release',
+                            'reversal', 'interest')) NOT VALID;
+        ALTER TABLE ledger_transactions VALIDATE CONSTRAINT ledger_transactions_kind_check;
+    END IF;
+END $$;
+
+-- Which accounts earn interest, and at what annual rate (basis points: 425 = 4.25%).
+-- Owned by app/interest.py. Rates are illustrative.
+CREATE TABLE IF NOT EXISTS savings_accounts (
+    account_id       TEXT PRIMARY KEY REFERENCES accounts (id),
+    annual_rate_bp   INTEGER NOT NULL CHECK (annual_rate_bp BETWEEN 0 AND 2000),
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- One row per account and day: what was accrued, the fraction of a cent
+-- carried to the next day, and the ledger transaction that paid it (NULL when
+-- the day's interest was under one cent). The primary key makes the daily job
+-- safe to run twice. Append-only, like the ledger.
+CREATE TABLE IF NOT EXISTS interest_accruals (
+    account_id             TEXT NOT NULL REFERENCES accounts (id),
+    accrual_date           DATE NOT NULL,
+    balance_cents          BIGINT NOT NULL,
+    annual_rate_bp         INTEGER NOT NULL,
+    interest_cents         BIGINT NOT NULL CHECK (interest_cents >= 0),
+    carry_units            BIGINT NOT NULL CHECK (carry_units >= 0),
+    ledger_transaction_id  BIGINT REFERENCES ledger_transactions (id),
+    created_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (account_id, accrual_date),
+    CHECK ((interest_cents > 0) = (ledger_transaction_id IS NOT NULL))
+);
+DROP TRIGGER IF EXISTS interest_accruals_append_only ON interest_accruals;
+CREATE TRIGGER interest_accruals_append_only BEFORE UPDATE OR DELETE ON interest_accruals
+    FOR EACH ROW EXECUTE FUNCTION reject_audit_change();
+
+-- Keep this block last: it puts the write fence on every table above (V7),
+-- including the tables V8 added.
 DO $$
 DECLARE t TEXT;
 BEGIN

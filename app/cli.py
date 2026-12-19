@@ -19,6 +19,11 @@ V6 (AI, all models SIMULATED):
 
 V7: with CHB_REGION_DATABASE_URLS and CHB_WITNESS_PATH set, every command except
 migrate connects to the current writer region and carries its fencing token.
+
+V8 (interest on savings accounts, rounding rule in app/interest.py):
+
+    python -m app.cli open-savings ACCOUNT_ID --rate-bp 425   # 4.25% a year
+    python -m app.cli accrue-interest [--date YYYY-MM-DD]     # the daily job (default: yesterday)
 """
 
 from __future__ import annotations
@@ -27,12 +32,13 @@ import argparse
 import json
 import os
 import random
+from datetime import date, timedelta
 
 import psycopg
 from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
 
-from app import accounts, fencing, ledger, outbox, payments
+from app import accounts, fencing, interest, ledger, outbox, payments
 from app.ai import compliance, disputes, fraud, gateway, kyc
 from app.db import apply_schema
 
@@ -103,6 +109,12 @@ def main() -> None:
         decide.add_argument("--note", default="")
     dispute_log.add_argument("id", type=int)
     sub.add_parser("compliance-summary", help="summarise an account's alerts").add_argument("account")
+    savings = sub.add_parser("open-savings", help="V8: make an account earn interest")
+    savings.add_argument("account")
+    savings.add_argument("--rate-bp", type=int, required=True, help="annual rate, 425 = 4.25%%")
+    accrue = sub.add_parser("accrue-interest", help="V8: the daily interest job")
+    accrue.add_argument("--date", type=date.fromisoformat,
+                        default=date.today() - timedelta(days=1))
     args = parser.parse_args()
 
     conninfo = os.environ["CHB_DATABASE_URL"]
@@ -123,7 +135,7 @@ def main() -> None:
                 handled = _ai_command(conn, args, conninfo)
             except (kyc.KycError, disputes.DisputeError) as exc:
                 raise SystemExit(str(exc)) from None
-            if not handled:
+            if not handled and not _interest_command(conn, args):
                 _ops_command(conn, args)
 
 
@@ -159,6 +171,20 @@ def _ai_command(conn: psycopg.Connection, args: argparse.Namespace, conninfo: st
             summary = compliance.summarise_account(conn, ai, args.account)
         gateway.close_gateway(ai)
         print(json.dumps(summary, indent=2))
+    else:
+        return False
+    return True
+
+
+def _interest_command(conn: psycopg.Connection, args: argparse.Namespace) -> bool:
+    """V8: savings accounts and the daily interest job. False for other commands."""
+    if args.command == "open-savings":
+        with conn.transaction():
+            interest.open_savings(conn, args.account, args.rate_bp)
+        print(f"{args.account} earns {args.rate_bp / 100:.2f}% a year (daily, whole cents)")
+    elif args.command == "accrue-interest":
+        for row in interest.accrue_day(conn, args.date):
+            print(json.dumps(row, default=str))
     else:
         return False
     return True

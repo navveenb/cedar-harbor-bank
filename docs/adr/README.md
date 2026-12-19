@@ -23,11 +23,13 @@ exist only for the decisions this code has made so far.
 |---|---|---|---|---|
 | [0001](0001-relational-database-for-the-ledger.md) | ADR-001 | Relational database for the ledger at launch (PostgreSQL, double-entry, append-only) | V1 | 11, 12 |
 | [0008](0008-modular-monolith-first.md) | ADR-008 | Application architecture: modular monolith first | V1 | 8, 10 |
+| [0010](0010-the-build-loop-and-its-gates.md) | ADR-010 | How code gets built: the build loop and its review gates (agents in a sandbox, CODEOWNERS, protected acceptance tests, nine gates, canary) | V8 | 9, 32 |
 | [0011](0011-idempotency-keys-and-immutable-entries.md) | ADR-011 | Every money-moving request carries an idempotency key; entries are immutable, corrected by reversals | V1 | 11 |
 | [0014](0014-infrastructure-stateless-containers.md) | ADR-014 | Infrastructure: serverless, containers or VMs (stateless containers behind a load balancer) | V2 | 14 |
 | [0015](0015-what-may-and-may-never-be-cached.md) | ADR-015 | What may and may never be cached (queries first, then a shared cache for history only) | V3 | 15 |
 | [0016](0016-synchronous-or-asynchronous-payments.md) | ADR-016 | Communication: synchronous or asynchronous payments (transactional outbox, idempotent consumers, retries, dead letters) | V4 | 16 |
 | [0017](0017-splitting-services-and-versioning-apis.md) | ADR-017 | Splitting services and versioning APIs (one service, saga, circuit breaker, /v1 beside /v2) | V5 | 17 |
+| [0018](0018-how-we-change-the-running-bank.md) | ADR-018 | How we change the running bank: expand and contract read by a gate, named restore points, corrections by reversal, canary releases | V8 | 18, 32 |
 | [0019](0019-ai-deployment-hosted-or-self-hosted.md) | ADR-019 | AI deployment: hosted API or self-hosted model (a mix, behind one AI gateway) | V6 | 19 |
 | [0020](0020-fraud-one-model-call-rules-decide.md) | ADR-020 | Fraud: one model call, rules decide | V6 | 20 |
 | [0021](0021-kyc-workflow-rules-and-people-decide.md) | ADR-021 | KYC: AI workflow with structured outputs, rules and people decide | V6 | 21 |
@@ -40,6 +42,10 @@ exist only for the decisions this code has made so far.
 Course decisions this repo follows without a file of its own: money stored as whole cents
 with currency (course ADR-005) and "only the ledger module writes ledger entries" (course
 ADR-006, checked by `tests/test_architecture.py`).
+
+Parts 28 to 30 and 32 (V8) add no new course ADR: V8 builds what ADR-010 (Part 9) and
+ADR-018 (Part 18) decided, so their repo files arrive with it. The testing material is
+described in `docs/testing/README.md`, operations in `docs/operations/README.md`.
 
 Part 31 (V7, observability) has no course ADR; its design is described in
 `docs/observability/README.md`. Part 26's recovery targets and measured numbers are in

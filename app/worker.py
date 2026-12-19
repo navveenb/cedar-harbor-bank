@@ -26,6 +26,10 @@ Settings (environment variables, all optional):
                              CHB_LEASE_TTL_S: follow the writer region (app/fencing.py)
     CHB_WORKER_RECONCILE_EVERY_S  how often reconcile runs (default 30)
 
+    V8 (Part 30's chaos experiments):
+    CHB_WORKER_RECONCILE_OLDER_THAN_S  ask the rail about payments "sent" longer than
+                             this (default 60)
+
 Run several workers to process faster: SKIP LOCKED keeps them off each
 other's rows. The batch size is also a simple form of backpressure towards
 the rail: a worker never has more than one batch in flight, however long the
@@ -194,7 +198,8 @@ def main() -> None:
                     worker_id=os.environ.get("CHB_WORKER_ID") or f"worker-{os.getpid()}",
                     batch_size=int(os.environ.get("CHB_WORKER_BATCH", "10")),
                     max_attempts=int(os.environ.get("CHB_WORKER_MAX_ATTEMPTS", "6")),
-                    periodic=lambda: payment_saga.reconcile(db, rail, older_than_s=60),
+                    periodic=lambda: payment_saga.reconcile(db, rail, older_than_s=float(
+                        os.environ.get("CHB_WORKER_RECONCILE_OLDER_THAN_S", "60"))),
                     periodic_every_s=float(os.environ.get("CHB_WORKER_RECONCILE_EVERY_S", "30")))
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())

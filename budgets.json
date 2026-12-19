@@ -1,0 +1,55 @@
+{
+  "about": "Budgets the build gates hold every change to (scripts/gates.py, ADR 0010). People own this file (CODEOWNERS); a change to it needs a reviewer and, for a budget that grows, the reason in the commit or an ADR (Part 5: 'energy per successful transfer within 10% of the baseline, or an ADR explains why'). All numbers are illustrative and machine-dependent: re-measure the baseline at the previous tag on your own machine.",
+  "performance_smoke": {
+    "transfer_p99_ms_max": 250,
+    "balance_p99_ms_max": 100,
+    "history_p99_ms_max": 100,
+    "server_errors_max": 0
+  },
+  "energy": {
+    "baseline_cpu_ms_per_successful_request": 4.3,
+    "baseline_measured": "tag v7, scripts/quality/perf_smoke.py, median of 5 runs, the course build machine (4 vCPU cloud VM, app, PostgreSQL and load generator together)",
+    "allowed_increase": 0.1
+  },
+  "ai_per_successful_outcome": {
+    "about": "About 25% above the values V8 measured with the evals/ case sets (SIMULATED models).",
+    "kyc_extraction": {
+      "usd_micros_max": 230,
+      "mwh_max": 13
+    },
+    "support_assistant": {
+      "usd_micros_max": 65,
+      "mwh_max": 14
+    },
+    "fraud_scoring": {
+      "usd_micros_max": 15,
+      "mwh_max": 1
+    },
+    "disputes_agent": {
+      "usd_micros_max": 7800,
+      "mwh_max": 415
+    }
+  },
+  "complexity": {
+    "limit_per_function": 12,
+    "known_exceptions": {
+      "app/ai/support.py ask": 25,
+      "app/ai/fraud_training.py train": 18,
+      "app/ai/gateway.py _call": 18,
+      "app/ai/kyc.py _simulated_extractor": 17,
+      "app/ai/disputes.py check_claims": 15,
+      "app/ai/kyc.py schema_errors": 14
+    },
+    "known_exceptions_rule": "Functions written before the gate existed (V1 to V7). Each may only get simpler; a new function over the limit fails the gate."
+  },
+  "duplication": {
+    "window_statements": 6,
+    "max_duplicated_blocks": 0,
+    "folders": [
+      "app",
+      "services",
+      "telemetry",
+      "scripts"
+    ]
+  }
+}

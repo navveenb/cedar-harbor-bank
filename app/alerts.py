@@ -70,6 +70,8 @@ RULES = [
          "same payment under two keys", "hold the second one for the customer to confirm"),
     Rule("Accepted, then failed", "accepted_but_failed", 1, 5, False,
          "a 2xx answer, no completed transaction", "tell the customers; find the cause"),
+    Rule("Ledger moved a different amount", "confirmed_amount_mismatch", 1, 1, False,
+         "customers charged more or less than confirmed", "roll back the release (V8 runbook)"),
 ]
 
 

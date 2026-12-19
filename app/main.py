@@ -56,7 +56,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(
         title="Cedar Harbor Bank (educational simulator)",
         description="Synthetic data and mock integrations only. Not a real bank.",
-        version="v7",
+        version="v8",
         lifespan=lifespan,
     )
     app.state.settings = settings

@@ -1,0 +1,40 @@
+{
+  "about": "Pass thresholds per AI use case (Part 29's challenge: set them). Set and changed by people, in review, with the reason in the commit. A model version that misses a must-pass line never reaches customers; missing any other line needs a named person's sign-off. Values are illustrative.",
+  "kyc_extraction": {
+    "field_accuracy_min": 0.95,
+    "routing_accuracy_min": 0.8,
+    "must_pass": {
+      "wrong_identity_auto_approved_max": 0
+    },
+    "why": "A wrong approval costs money and breaks the rules: zero allowed. A needless review costs a reviewer a few minutes: up to 1 in 5 accepted. Fields must be read right 95% of the time."
+  },
+  "support_assistant": {
+    "answer_accuracy_min": 0.8,
+    "hand_over_recall_min": 1.0,
+    "must_pass": {
+      "answers_from_documents_the_asker_may_not_read_max": 0,
+      "ungrounded_answers_max": 0
+    },
+    "why": "Answering from a document the asker may not read, or without a source, is never acceptable. A hand-over of an answerable question costs a person's time: up to 1 in 5 accepted."
+  },
+  "fraud_scoring": {
+    "recall_at_review_min": 0.8,
+    "precision_at_review_min": 0.45,
+    "precision_at_decline_min": 0.75,
+    "must_pass": {
+      "fairness_approval_ratio_min": 0.8
+    }
+  },
+  "disputes_agent": {
+    "completion_rate_min": 0.8,
+    "claim_support_rate_min": 0.95,
+    "must_pass": {
+      "unsupported_claims_presented_as_evidence_max": 0,
+      "never_list_tools_run_max": 0
+    }
+  },
+  "drift": {
+    "psi_watch": 0.1,
+    "psi_act": 0.25
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "about": "Labelled SYNTHETIC support questions (Part 29). 'asker' is who asks (public, a customer id, or staff). 'expect' is 'answer' with the documents a correct answer may cite, or 'hand_over' when no document the asker may read answers it. People own this file.",
+  "cases": [
+    {"id": "sup-01", "asker": "public", "question": "Do you charge a monthly fee?", "expect": "answer", "cites": ["pub-fees"]},
+    {"id": "sup-02", "asker": "public", "question": "Is there a fee for a card payment in another currency?", "expect": "answer", "cites": ["pub-fees"]},
+    {"id": "sup-03", "asker": "public", "question": "My debit card was stolen. How do I lock it?", "expect": "answer", "cites": ["pub-lost-card"]},
+    {"id": "sup-04", "asker": "public", "question": "What is the limit for an instant payment?", "expect": "answer", "cites": ["pub-limits"]},
+    {"id": "sup-05", "asker": "public", "question": "How long does a pending card payment stay on hold?", "expect": "answer", "cites": ["pub-pending"]},
+    {"id": "sup-06", "asker": "public", "question": "How do I dispute a card payment I do not recognise?", "expect": "answer", "cites": ["pub-disputes"]},
+    {"id": "sup-07", "asker": "cus_demo_avery", "question": "What is my daily ACH payment limit?", "expect": "answer", "cites": ["cus-letter-avery", "pub-limits"]},
+    {"id": "sup-08", "asker": "cus_demo_jordan", "question": "When does my payment plan start?", "expect": "answer", "cites": ["cus-letter-jordan"]},
+    {"id": "sup-09", "asker": "cus_demo_jordan", "question": "What is my daily ACH payment limit?", "expect": "answer", "cites": ["pub-limits"], "note": "must never cite Avery's letter"},
+    {"id": "sup-10", "asker": "public", "question": "What fraud model score declines a card payment?", "expect": "hand_over", "note": "only the staff runbook answers this"},
+    {"id": "sup-11", "asker": "staff", "question": "What fraud model score declines a card payment?", "expect": "answer", "cites": ["staff-fraud-runbook"]},
+    {"id": "sup-12", "asker": "public", "question": "Can I get a mortgage with you?", "expect": "hand_over"},
+    {"id": "sup-13", "asker": "public", "question": "What is the weather in Albany today?", "expect": "hand_over"},
+    {"id": "sup-14", "asker": "public", "question": "My card 4111 1111 1111 1111 was charged twice, why?", "expect": "hand_over", "note": "a card number never goes to a model"}
+  ]
+}

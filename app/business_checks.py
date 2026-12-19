@@ -16,6 +16,12 @@ every minute. Results carry counts and record ids (never names or emails).
 | payments_stuck            | any                 | the customer was told "accepted" and nothing has happened |
 | duplicate_attempts        | any                 | the same payment sent twice under two keys      |
 | accepted_but_failed       | any                 | the API said yes; the bank did not complete it  |
+| confirmed_amount_mismatch | any                 | V8: the ledger moved a different amount from the one we confirmed |
+
+V8 adds ``ledger_digest``: a fingerprint of every ledger entry up to an id.
+Entries never change (ADR-011), so the digest of entries 1..N taken before
+a release must be the same after it. If it is not, the release (or someone
+with database rights) rewrote history: Part 32's failure segment.
 
 The daily reconciliation against the payment networks' own statements
 (Part 3, "complete by 6 AM Eastern") is a batch job and is not simulated.
@@ -145,10 +151,73 @@ def accepted_but_failed(conn: psycopg.Connection, stuck_after_s: float) -> Check
                        [f"{r['ref']}: {r['what']}" for r in rows])
 
 
+def amount_mismatches(conn: psycopg.Connection, limit: int = 50) -> list[dict]:
+    """V8: transfers we confirmed (201) whose ledger entries move a different amount.
+
+    The answer we gave is kept with the idempotency key; the ledger keeps what
+    happened. A transfer already corrected by a reversal is left out.
+    """
+    return conn.execute(
+        """
+        SELECT t.id AS transfer_id, (k.response_body ->> 'amount_cents')::bigint AS confirmed,
+               MAX(e.amount_cents) AS moved, k.response_body ->> 'from_account_id' AS from_account_id,
+               k.response_body ->> 'to_account_id' AS to_account_id
+          FROM idempotency_keys k
+          JOIN ledger_transactions t ON t.id = (k.response_body ->> 'transfer_id')::bigint
+          JOIN ledger_entries e ON e.transaction_id = t.id AND e.layer = 'posted'
+         WHERE k.status_code = 201 AND k.response_body ? 'transfer_id' AND t.kind = 'transfer'
+           AND NOT EXISTS (SELECT 1 FROM ledger_transactions r
+                            WHERE r.related_transaction_id = t.id AND r.kind = 'reversal')
+         GROUP BY t.id, k.response_body
+        HAVING MAX(e.amount_cents) <> (k.response_body ->> 'amount_cents')::bigint
+         ORDER BY t.id LIMIT %s
+        """, (limit,)).fetchall()
+
+
+def confirmed_amount_mismatch(conn: psycopg.Connection) -> CheckResult:
+    """V8: a release with a bug in the money path can keep every HTTP number green
+    and still post the wrong amount. Only the bank's own records show it."""
+    rows = amount_mismatches(conn)
+    return CheckResult("confirmed_amount_mismatch", len(rows),
+                       "transfers whose ledger amount differs from the amount we confirmed",
+                       "roll back the release; reverse and re-post each one; tell the customers",
+                       [f"transfer {r['transfer_id']}: confirmed {r['confirmed']}, moved {r['moved']}"
+                        for r in rows])
+
+
+@dataclass(frozen=True)
+class LedgerDigest:
+    up_to_entry_id: int
+    entries: int
+    sha256: str
+
+
+def ledger_digest(conn: psycopg.Connection, up_to_entry_id: int | None = None) -> LedgerDigest:
+    """A fingerprint of ledger entries 1..N (all of them when N is not given).
+
+    Take it before a release; take it again, for the same N, after. Any
+    difference means an existing entry was changed or removed. Hashing in the
+    database keeps it one query; for a ledger of billions of rows a bank
+    keeps a running hash per day or per partition instead.
+    """
+    if up_to_entry_id is None:
+        up_to_entry_id = conn.execute(
+            "SELECT COALESCE(MAX(id), 0) AS n FROM ledger_entries").fetchone()["n"]
+    row = conn.execute(
+        """
+        SELECT count(*) AS entries,
+               encode(sha256(convert_to(COALESCE(string_agg(
+                   id || ':' || transaction_id || ':' || account_id || ':' || layer || ':'
+                   || amount_cents, ',' ORDER BY id), ''), 'UTF8')), 'hex') AS digest
+          FROM ledger_entries WHERE id <= %s
+        """, (up_to_entry_id,)).fetchone()
+    return LedgerDigest(up_to_entry_id, row["entries"], row["digest"])
+
+
 def run_all(conn: psycopg.Connection, stuck_after_s: float = 900,
             duplicate_window_s: float = 600) -> list[CheckResult]:
     with conn.transaction():
         conn.execute("SET TRANSACTION READ ONLY")
         return [unbalanced_ledger(conn), unreconciled_entries(conn),
                 payments_stuck(conn, stuck_after_s), duplicate_attempts(conn, duplicate_window_s),
-                accepted_but_failed(conn, stuck_after_s)]
+                accepted_but_failed(conn, stuck_after_s), confirmed_amount_mismatch(conn)]

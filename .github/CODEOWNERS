@@ -1,0 +1,40 @@
+# Who must review a change, by path (V8, Part 9 and ADR 0010). Team names are
+# ILLUSTRATIVE: Cedar Harbor Bank is fictional. The code host asks these teams for
+# a review and blocks the merge without one. A change is never reviewed by its
+# author, and never only by an AI reviewer. Later lines win over earlier ones.
+
+*                                   @cedar-harbor/platform
+
+# Money. Only the ledger module writes ledger entries (course ADR-006).
+/app/ledger.py                      @cedar-harbor/ledger-owners
+/app/interest.py                    @cedar-harbor/ledger-owners @cedar-harbor/product-savings
+/app/corrections.py                 @cedar-harbor/ledger-owners @cedar-harbor/operations
+/app/schema.sql                     @cedar-harbor/ledger-owners @cedar-harbor/dba
+/migrations/                        @cedar-harbor/ledger-owners @cedar-harbor/dba
+/app/transfers.py                   @cedar-harbor/ledger-owners @cedar-harbor/payments
+/app/payments.py                    @cedar-harbor/payments
+/app/payment_saga.py                @cedar-harbor/payments
+/services/rail_gateway/             @cedar-harbor/payments-integrations
+/tests/contracts/                   @cedar-harbor/payments @cedar-harbor/payments-integrations
+
+# Pass criteria are written by people, never by the code's author or an AI agent.
+/tests/acceptance/                  @cedar-harbor/product-owner @cedar-harbor/ledger-owners
+/evals/                             @cedar-harbor/model-risk @cedar-harbor/product-owner
+/budgets.json                       @cedar-harbor/architecture @cedar-harbor/finops
+
+# AI: every model call goes through the gateway; agents are fenced.
+/app/ai/                            @cedar-harbor/ai-platform
+/app/ai/fraud.py                    @cedar-harbor/ai-platform @cedar-harbor/fraud-ops @cedar-harbor/model-risk
+/app/ai/fraud_model_v1.json         @cedar-harbor/model-risk
+/app/ai/disputes.py                 @cedar-harbor/ai-platform @cedar-harbor/disputes-ops @cedar-harbor/compliance
+/app/dispute_deadlines.py           @cedar-harbor/compliance
+
+# Security, resilience and the rules for builders.
+/app/security.py                    @cedar-harbor/security
+/app/fencing.py                     @cedar-harbor/sre @cedar-harbor/dba
+/scripts/failover.py                @cedar-harbor/sre
+/scripts/gates.py                   @cedar-harbor/architecture @cedar-harbor/security
+/scripts/quality/                   @cedar-harbor/architecture @cedar-harbor/security
+/.github/                           @cedar-harbor/architecture @cedar-harbor/security
+/AGENTS.md                          @cedar-harbor/architecture
+/docs/adr/                          @cedar-harbor/architecture

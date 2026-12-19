@@ -28,6 +28,12 @@ from app.security import require_api_key, valid_webhook_signature
 _VALID_IDEMPOTENCY_KEY = re.compile(r"^[\x21-\x7e]{1,255}$")  # printable ASCII, no spaces
 READ_SOURCE_HEADER = "X-Read-Source"
 CACHE_HEADER = "X-Cache"  # hit, miss or off: watch caching work (V3)
+# Rows per history page when the client does not say. /v1 keeps 50, its frozen
+# contract. The spec's budget is 20 (Part 5, green coding: send what the screen
+# shows), so /v2 uses 20 (V8). Either takes ?limit= up to 200.
+HISTORY_DEFAULT_LIMIT_V1 = 50
+HISTORY_DEFAULT_LIMIT_V2 = 20
+HISTORY_MAX_LIMIT = 200
 
 AccountIdPath = Annotated[str, Path(pattern=ACCOUNT_ID_PATTERN)]
 ClientId = Annotated[str, Depends(require_api_key)]
@@ -76,6 +82,7 @@ def health(request: Request) -> JSONResponse:
     all_ok = all(state in ("ok", "not_configured") for state in [*databases.values(), cache])
     body = {"status": "ok" if all_ok else "degraded",
             "instance": request.app.state.settings.instance_name,
+            "release": request.app.state.settings.release,
             "databases": databases,
             "cache": cache}
     router = getattr(request.app.state, "router", None)
@@ -97,7 +104,8 @@ def post_transfer(
 ) -> JSONResponse:
     """Move money between two accounts, exactly once per Idempotency-Key."""
     key = require_idempotency_key(idempotency_key)
-    result = transfers.create_transfer(_db(request), client_id, key, body, cache=_cache(request))
+    result = transfers.create_transfer(_db(request), client_id, key, body, cache=_cache(request),
+                                       faults=request.app.state.settings.faults())
     log_event("transfer", status=result.status_code, replayed=result.replayed,
               transfer_id=result.body.get("transfer_id"))
     headers = {"Idempotent-Replayed": "true"} if result.replayed else {}
@@ -143,11 +151,19 @@ def get_transactions(
     account_id: AccountIdPath,
     request: Request,
     response: Response,
-    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    limit: Annotated[int, Query(ge=1, le=HISTORY_MAX_LIMIT)] = HISTORY_DEFAULT_LIMIT_V1,
     before: Annotated[int | None, Query(ge=1, description="Entry id to page before")] = None,
     from_date: Annotated[date | None, Query(description="First day (UTC) of a statement period")] = None,
     to_date: Annotated[date | None, Query(description="Last day (UTC) of a statement period")] = None,
 ) -> HistoryResponse:
+    return history_page(request, response, account_id, limit, before, from_date, to_date)
+
+
+def history_page(request: Request, response: Response, account_id: str, limit: int,
+                 before: int | None, from_date: date | None, to_date: date | None) -> HistoryResponse:
+    """One page of history, shared by /v1 and /v2 (they differ only in the default limit)."""
+    if "history_errors" in request.app.state.settings.faults():
+        raise RuntimeError("SIMULATED bug in this release: history fails (CHB_RELEASE_FAULTS)")
     if from_date and to_date and from_date > to_date:
         raise InvalidPeriod("from_date must be on or before to_date")
     cache = _cache(request)

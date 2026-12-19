@@ -31,6 +31,7 @@ from telemetry import tracing
 
 REQUEST_ID_HEADER = "X-Request-ID"
 SERVED_BY_HEADER = "X-Served-By"
+RELEASE_HEADER = "X-Release"  # V8: which release answered (canary or stable)
 TRACE_ID_HEADER = "X-Trace-ID"
 PRIMARY_REGION_HEADER = "X-Primary-Region"  # V7: which region took this request's writes
 _VALID_REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -85,6 +86,7 @@ def log_event(message: str, level: int = logging.INFO, **fields: object) -> None
 def install_request_context(app: FastAPI) -> None:
     """Add request ids, a server span, metrics, one access log line, and safe 5xx answers."""
     instance = app.state.settings.instance_name
+    release = app.state.settings.release
 
     @app.middleware("http")
     async def request_context(request: Request, call_next):
@@ -115,6 +117,7 @@ def install_request_context(app: FastAPI) -> None:
                 monitoring.record_cache(app.state.metrics, cache_result)
             response.headers[REQUEST_ID_HEADER] = request_id
             response.headers[SERVED_BY_HEADER] = instance
+            response.headers[RELEASE_HEADER] = release
             response.headers[TRACE_ID_HEADER] = span.context.trace_id
             region = getattr(getattr(app.state, "db", None), "primary", None)
             if getattr(region, "region", None):

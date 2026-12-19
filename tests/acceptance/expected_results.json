@@ -1,0 +1,20 @@
+{
+  "about": "Expected results for the acceptance tests, written by people from the spec (Part 5) and the answer to its challenge (Part 6). An AI coding agent never edits this folder (AGENTS.md); CODEOWNERS sends every change here to the product owner and the ledger owners, and scripts/gates.py fails when a file here changes without an approved manifest.",
+  "send_money": {
+    "alice_opening_cents": 120000,
+    "amount_cents": 50000,
+    "alice_after_cents": 70000,
+    "bob_after_cents": 50000,
+    "status": "posted",
+    "status_note": "The spec says 'completed'; the API's word for a completed transfer is 'posted' (V1 contract).",
+    "acknowledged_within_ms": 2000,
+    "retry_same_key_other_amount": {"status_code": 422, "code": "idempotency_key_reused"},
+    "insufficient": {"alice_opening_cents": 30000, "status_code": 422, "code": "insufficient_funds",
+                     "customer_message": "Not enough available balance",
+                     "message_note": "The API gives a code; the app shows the customer the spec's wording for that code."}
+  },
+  "not_built": {
+    "scenario_4": "A payment held for fraud review: payments to other banks are scored in SHADOW mode only (V6, ADR 0020); no hold, review queue or analyst decision exists for them.",
+    "scenario_5": "An ACH payment after the cut-off: the mock rails settle instantly (V4, ADR 0016); no business days, cut-off times or expected dates exist."
+  }
+}

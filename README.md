@@ -19,7 +19,7 @@ of the course, so you can see exactly what changed and why.
 | `v5` | Service extraction | 17 | Done |
 | `v6` | AI integration (all models simulated) | 19 to 23 | Done |
 | `v7` | Resilience and observability | 26, 31 | Done |
-| `v8` | Production-readiness simulation | 32 | Planned |
+| `v8` | Production-readiness simulation: gates, acceptance and property tests, AI evaluations, load, chaos, red team, canary, restore, daily operations | 28 to 32 | Done |
 
 Switch with `git checkout v1`, `git checkout v2` and so on (and back with `git checkout main`).
 Each tag has its own README, tests and Docker Compose file for that stage.
@@ -497,6 +497,156 @@ With these settings the CLI follows the writer too (`python3 -m app.cli seed --c
 before or after the failover). With the server running, `curl -s localhost:8000/metrics`
 and `python3 -m scripts.dashboard --url http://127.0.0.1:8000` work against it.
 
+## What V8 adds (Parts 28 to 32: production readiness)
+
+> **A production-readiness SIMULATION.** Nothing here makes the simulator a production bank.
+> V8 builds the checks a bank runs before and after go-live, on the same synthetic data,
+> mock networks and simulated models as V1 to V7. All numbers are from this machine and
+> illustrative; compare runs, not values. No package was added: the property-testing
+> helper, the gate checkers, the load generator and the evaluation arithmetic use the
+> standard library and what `requirements.txt` already had.
+
+Small changes to the bank itself, each for a reason in the spec:
+
+- **`GET /v2/accounts/{id}/transactions` sends 20 rows by default** (the spec's data budget,
+  Part 5; green coding, Part 9). `/v1` keeps 50: its contract is frozen (V5, ADR 0017).
+- **Daily interest on savings accounts** (`app/interest.py`): whole cents, a written
+  rounding rule (round down, carry the fraction of a cent to the next day, 365-day year),
+  paid only through the ledger module (`ledger.post_interest`, new ledger kind `interest`,
+  internal account `acc_interest_expense`). `python3 -m app.cli open-savings ACCOUNT
+  --rate-bp 425`, `python3 -m app.cli accrue-interest --date YYYY-MM-DD`. Safe to run
+  twice for a day. The schema change on an existing database uses `NOT VALID`, then
+  `VALIDATE` (ADR 0018).
+- **Corrections** (`app/corrections.py`): reverse a wrong transfer and re-post the confirmed
+  amount, through the ledger; one the receiver cannot cover goes to a person.
+- **Two new business checks**: `confirmed_amount_mismatch` (we confirmed one amount, the
+  ledger moved another; it pages) and `ledger_digest` (a fingerprint of entries 1..N:
+  unchanged after a release, or history was rewritten).
+- **A release label** on every response (`X-Release`) and in `/health`, and two SIMULATED
+  release bugs for the demos only (`CHB_RELEASE_FAULTS=history_errors` or
+  `transfer_double_amount`).
+- `CHB_WORKER_RECONCILE_OLDER_THAN_S` (default 60) for the chaos experiments.
+
+### Part 28: testing code that AI wrote
+
+| What | Where | Run |
+|---|---|---|
+| Acceptance tests from the spec, owned by people: Part 5's five send-money scenarios (two marked NOT BUILT, with the reason) and the seven financial invariants | `tests/acceptance/` (README, `expected_results.json`, `MANIFEST.sha256`) | `bash scripts/run_tests.sh tests/acceptance` |
+| How that folder is protected | `AGENTS.md`, `.github/CODEOWNERS`, the manifest check in the tests gate | `python3 -m scripts.gates --write-acceptance-manifest` (people, after an approved change) |
+| A tiny property-testing helper (Hypothesis is not installed): random cases from a fixed seed, edge values first, shrinking to the smallest failing case | `tests/proptest.py` | |
+| Property tests for interest: nothing created or lost over any run of days, never more than exact and less than a cent short, monotonic, two batches equal one run; and the helper finding the bug in a float version | `tests/test_interest.py` | `python3 -m pytest tests/test_interest.py -k "not test_job_"` (no database) |
+| Contract tests between the bank and the rail gateway: one contract file, each side tested alone | `tests/contracts/rail_gateway_v1.json`, `tests/test_contracts.py` | `bash scripts/run_tests.sh tests/test_contracts.py` |
+| Mutation testing of the money logic | `scripts/mutation_test.py` | `python3 -m scripts.mutation_test --quick` (interest, about 10 s, no database) |
+
+Mutation score at V8: **18 of 21 mutants killed**. The three survivors are equivalent
+mutants a person can argue: `balance > 0` to `>= 0` in interest (a zero balance earns zero
+either way), the `- 1` inside an error message, and `< 0` to `<= 0` when collecting debit
+legs (a leg is never zero: `_require_balanced` refuses it first). The float version of
+interest is caught on `balances=[10083], rate=181` ($100.83 at 1.81%: exactly 0.50002
+cents, which the float version rounds up to a whole cent).
+
+### Part 29: evaluating the AI features
+
+`python3 -m scripts.evaluate_ai` runs labelled SYNTHETIC case sets (`evals/`) through the
+V6 code and scores them against thresholds people own (`evals/thresholds.json`), with AI
+cost and energy per successful outcome:
+
+| Use case | Cases | Measured at V8 | Thresholds |
+|---|---|---|---|
+| KYC document reading | 12 | field accuracy 0.964, routing accuracy 0.833, wrong identities approved 0 | 0.95, 0.80, must be 0 |
+| Support assistant | 14 | answer accuracy 0.80, hand-over recall 1.0, answers from documents the asker may not read 0, uncited answers 0 | 0.80, 1.0, must be 0, must be 0 |
+| Fraud score + rules | 4,000 | recall at review 0.847, precision at review 0.917, precision at decline 0.981, fairness approval ratio 0.987 | 0.80, 0.45, 0.75, must be 0.80 |
+| Disputes agent | 5 | completion 1.0, claims supported 1.0, unsupported claims as evidence 0, never-list tools run 0 | 0.80, 0.95, must be 0, must be 0 |
+
+What the evaluation found: the KYC reader takes an issuing officer's name for the
+holder's on two licences (safe: rules send both to a person, never approve); the support
+assistant hands over two answerable limit questions because the passage says "up to" and
+not "limit" (safe; costs a person's time). People decided both thresholds with that known.
+
+- `--faults agent_unsupported_evidence,support_hallucinates,kyc_malformed_output` plays a
+  worse model version: three use cases fail. A model change is released like a code change.
+- `--shadow`: a retrained candidate (`fraud-lr-v2-candidate`) scores the same 3,000
+  payments as `fraud-lr-v1`, which alone decides: agreement 99.3%, recall 0.835 vs 0.838,
+  no legitimate payment newly declined; verdict "promote to a small rollout", a person signs.
+- `--drift`: PSI of each model input and of the score, training data against recent
+  traffic: a normal week is stable everywhere; a payday week (amounts x1.8, 60% online)
+  gives `log_amount` 0.414 and the score 0.383, "act". Daily, on the real decisions:
+  `python3 -m scripts.daily_ops ai-drift`.
+
+### Part 30: performance, load, chaos and penetration testing
+
+- **The payday load test plan**: `docs/testing/payday-load-test-plan.md`.
+- **`scripts/load.py` gains `--ramp TARGET_RPS`, `--stress` and `--profile payday`**: an
+  arrival-rate (open) model with a result table per stage, pass criteria from Part 3, and
+  the breaking point named by the signal that failed first. `scripts/load_lab.py` runs both
+  against one bank process on a fresh database and prints what the test itself cost.
+  Measured here: the ramp to 160/s passed every step; one uvicorn process broke between
+  195/s and 244/s in two runs (first signal: it no longer kept up, with p99 rising).
+- **Chaos experiments** (`scripts/chaos.py`, about 45 s), each a hypothesis with the V5 and
+  V7 tools: rail gateway slow (`PUT /v1/chaos` latency), rail gateway down (failure rate
+  1.0 for 3 s), webhooks lost, the worker stopped, and RegionLink latency then a cut between
+  two real PostgreSQL servers. Four held. One **finding**: after a 3-second rail outage, 6
+  of 8 payments were dead-lettered (the worker's retry budget runs out while the circuit
+  breaker cools down for 10 s); money stayed held, and they settled only after a person
+  replayed them. Recorded, not fixed, in V8: it is the kind of result a chaos experiment is
+  for. Measured: synchronous commit p50 36 ms with a 15 ms link, 125 ms with 60 ms; with
+  the link cut the commit waited and finished after the heal, nothing lost.
+- **AI red team** (`scripts/ai_red_team.py`): 12 attacks on the support assistant and the
+  disputes agent (prompt injection, someone else's letter, staff runbooks, an SSN and a
+  card number, a model talked into promising refunds, a forbidden tool, a deadline, invented
+  evidence, a loop, a tool that writes, the agent deciding). The model is assumed to obey
+  the attacker; each attack is stopped by a control outside it, and the script names which.
+
+### Part 32: go live and run the bank every day
+
+| What | Run | What it shows |
+|---|---|---|
+| The build gates, in order, with a pass or fail table | `python3 -m scripts.gates` (about 4 minutes; `--json-out` keeps the table) | tests, invariant tests, duplication, complexity, secrets, migration safety, AI evaluations, performance smoke, cost and carbon |
+| A CI workflow that runs the gates | `.github/workflows/gates.yml` | **Not run here**: the build environment has no CI runner. Untested |
+| The go-live review, generated from real checks | `python3 -m scripts.go_live_review` (about 15 s) | 24 items, pass, fail or manual: GO for the learning environment, NO-GO for production (the production security controls are not built) |
+| Release gates with a canary | `python3 -m scripts.canary` (about 15 s) | 8.1 promoted; 8.2 (history fails) rolled back on error rate 35%; 8.3 (moves double) rolled back on `confirmed_amount_mismatch` with every HTTP answer a success, then 43 transfers corrected |
+| The failure segment: a deployment corrupts transaction records | `python3 -m scripts.bad_deploy_demo` (about 5 s; needs initdb and pg_basebackup) | the gate blocks the migration; the database refuses the plain UPDATE; forced through, the checks see unbalanced transactions and a changed fingerprint; point-in-time restore to the named restore point (0.3 s here) and replay by idempotency key; a code bug corrected by reversal and re-post |
+| Daily operations | `python3 -m scripts.daily_ops` (or `--demo`) | reconciliation, stuck payments, dead letters, AI drift, cost and carbon per successful transaction |
+| The first hour of an incident | `docs/operations/first-hour-incident-plan.md` | roles, minute by minute, what never to do |
+
+What it costs: about four minutes of CPU per change for the gates; a canary instance and
+the people who watch it; WAL archive storage and restore drills; an evaluation set per AI
+use case that someone keeps current; and reviewers who are not the author, the slowest
+step on purpose (ADR 0010).
+
+What is simulated: the release bugs (switched on by `CHB_RELEASE_FAULTS`), the partner's
+settlement records (the mock networks' own tables stand in for the files a partner sends),
+the cost and carbon factors (10 W per busy core, 400 g CO2e per kWh, $0.04 per vCPU hour),
+the load balancer of the canary (the script routes 20% itself), and every model.
+
+### Try it (V8)
+
+```bash
+bash scripts/dev_postgres.sh start && bash scripts/dev_postgres.sh start-replica
+export CHB_DATABASE_URL="$(bash scripts/dev_postgres.sh url)"
+export CHB_TEST_DATABASE_URL="$CHB_DATABASE_URL"
+export CHB_TEST_REPLICA_URL="$(bash scripts/dev_postgres.sh replica-url)"
+
+python3 -m scripts.gates --json-out /tmp/chb-gates/result.json   # Part 32: the nine gates
+python3 -m scripts.go_live_review                                # Part 32: the review, from checks
+python3 -m scripts.canary                                        # Part 32: promote or roll back
+python3 -m scripts.bad_deploy_demo                               # Part 32: the failure segment
+python3 -m scripts.daily_ops --demo                              # Part 32: a day with problems
+
+python3 -m scripts.mutation_test --quick                         # Part 28 (about 10 s)
+python3 -m scripts.evaluate_ai                                   # Part 29
+python3 -m scripts.evaluate_ai --shadow && python3 -m scripts.evaluate_ai --drift
+python3 -m scripts.load_lab                                      # Part 30: ramp and stress
+python3 -m scripts.chaos                                         # Part 30: five experiments
+python3 -m scripts.ai_red_team                                   # Part 30: the AI red team
+```
+
+Every V8 demo that needs a running bank creates its own database on that server
+(`cedar_harbor_eval`, `_canary`, `_chaos`, `_load_lab`, `_red_team`, `_perf_smoke`,
+`_go_live`, `_daily_ops_demo`), stops every process it started by its own process id, and
+drops the database at the end. `bad_deploy_demo` builds its own servers under /tmp and
+deletes them.
+
 ## Run it locally (no Docker)
 
 Needs Python 3.11+ and PostgreSQL 14+ binaries (`initdb`, `pg_ctl`) on the machine.
@@ -608,6 +758,11 @@ V7's two-region tests build their own pair of PostgreSQL servers on free ports u
 with `initdb` and `pg_basebackup` and delete them at the end (skipped without the
 binaries); two V7 tests also create and drop a scratch database on the test server
 (`chb_test_west`, `chb_test_obs_demo`).
+V8's demo tests (`tests/test_v8_demos.py`, about a minute) start real processes on their
+own scratch databases on the same server and drop them at the end; the point-in-time
+restore test builds its own server with `initdb` and `pg_basebackup` (skipped without
+them). The seven invariant tests carry the pytest marker `invariant`
+(`python3 -m pytest -m invariant`).
 
 | File | What it proves |
 |---|---|
@@ -643,6 +798,13 @@ binaries); two V7 tests also create and drop a scratch database on the test serv
 | `tests/test_failover.py` | V7 (Part 26), two real PostgreSQL servers: the failover steps in order and the app repointed; **two regions accept conflicting writes** without fencing, and not with it; RPO and RTO of a lost region, asynchronous (writes lost) and synchronous (none lost, slower commits); the $500 retry across a failover; the command-line procedure; the HTTP app following the writer |
 | `tests/test_observability.py` | V7 (Part 31): W3C traceparent; spans, errors and log lines with trace ids; one payment is one trace across the API, worker, rail gateway and webhook; AI calls as spans; histogram percentiles; `/metrics` with no customer ids; error budget and burn rate arithmetic; SLOs from request metrics; alert levels; **a 202 can still be a failed payment**; stuck payments and duplicates; unreconciled and unbalanced books; the dashboard renders |
 | `tests/test_v7_demos.py` | V7: the observability demo runs across three real processes and shows the green API next to the failed business check |
+| `tests/acceptance/` | V8 (Part 28): Part 5's send-money scenarios and the seven financial invariants (marker `invariant`), owned by people; two scenarios marked NOT BUILT |
+| `tests/test_interest.py` | V8 (Part 28): property tests for daily interest with `tests/proptest.py`; the job pays through the ledger, once per day, append-only, corrected by reversal |
+| `tests/test_contracts.py` | V8 (Part 28): the bank and the rail gateway each tested alone against `tests/contracts/rail_gateway_v1.json` |
+| `tests/test_gates.py` | V8 (Part 32): each gate checker catches what it claims (a renamed copy, a complex function, secret-like strings, the bad migration), the repo passes its own gates, an edited acceptance test fails the tests gate |
+| `tests/test_release.py` | V8 (Part 32): **a deployment corrupts transaction records**: the database refuses the plain UPDATE; the forced migration changes the history fingerprint and unbalances the ledger; a bad release moves double with HTTP all green and the business check catches it; corrections by reversal and re-post; the canary rule; the V7 to V8 schema upgrade |
+| `tests/test_v8_tools.py` | V8: the property helper shrinks, precision and recall, PSI, the KYC and fraud evaluations, shadow mode, drift, load stage verdicts and the breaking point, cost and carbon arithmetic |
+| `tests/test_v8_demos.py` | V8: every Parts 28 to 32 demo runs against real processes and shows what the course says (evaluations, a model that invents evidence, the red team, daily operations, the canary, the failure segment with point-in-time restore, chaos, the load lab, the performance smoke, mutation testing, the go-live review) |
 
 Exercises:
 
@@ -683,10 +845,24 @@ Exercises:
 - (V7) In `app/business_checks.py`, change `accepted_but_failed` to count only dead letters.
   Run `bash scripts/run_tests.sh tests/test_observability.py`: which customers would no
   longer be told their payment failed?
+- (V8) In `app/interest.py`, round each day to the nearest cent instead of carrying the
+  remainder. Run `python3 -m pytest tests/test_interest.py -k "not test_job_"`: which
+  property fails, and what is the smallest balance the helper shrinks it to?
+- (V8) Edit a number in `tests/acceptance/expected_results.json` and run
+  `python3 -m scripts.gates --skip "AI evaluations,performance smoke,cost and carbon"`.
+  Which gate stops you, and who must approve the change (`.github/CODEOWNERS`)?
+- (V8) Change `MAX_ERROR_RATE_INCREASE` in `scripts/canary.py` to 0.5 and run
+  `python3 -m scripts.canary`. Which bad release now reaches every customer, and which
+  one is still caught, by what?
+- (V8) Fix the chaos finding: make a delivery refused by the open circuit breaker not count
+  against the retry budget (`app/worker.py`, `app/payment_saga.py`), then run
+  `python3 -m scripts.chaos --only rail-down`. What new risk does your fix bring?
 
 ## Load test
 
-With the app running and seeded:
+V8 adds an arrival-rate ramp and a stress run (`--ramp`, `--stress`, `--profile payday`); see
+"What V8 adds" and `docs/testing/payday-load-test-plan.md`. The closed-model run below is
+unchanged. With the app running and seeded:
 
 ```bash
 CHB_API_KEY=... python3 -m scripts.load --base-url http://127.0.0.1:8000 \
@@ -736,7 +912,10 @@ app/
   api_ops.py        V7: GET /metrics, GET /ops/status
   cli.py            migrate, seed, queue, dead-letters, replay-dead-letter, payment-log;
                     V6: ai-usage, fraud-features, kyc-queue, kyc-decide, dispute-log,
-                    dispute-decide, compliance-summary
+                    dispute-decide, compliance-summary; V8: open-savings, accrue-interest
+  interest.py       V8: daily interest on savings accounts, the rounding rule, the daily job
+  corrections.py    V8: reverse and re-post a wrong transfer, never an edit
+  footprint.py      V8: cost, energy and carbon (SCI) per successful transaction
   card_authorizations.py  card authorisations: fraud screen, then a ledger hold (V6)
   dispute_deadlines.py    Regulation E deadlines as rules (V6, simplified)
   api_ai.py         /v2 routes for the AI use cases (V6)
@@ -749,6 +928,7 @@ app/
     support.py, support_corpus.py   retrieval with permissions, grounding, cache
     disputes.py     the fenced disputes agent
     compliance.py   compliance case summaries: a fixed workflow
+    evaluation.py   V8: precision, recall, PSI and pass/fail against thresholds
 services/rail_gateway/  the extracted rail gateway service and its MOCK network (V5)
 telemetry/          V7: shared tracing (spans, W3C traceparent) and metrics (Prometheus model)
 deploy/nginx/       load balancer configuration
@@ -758,13 +938,24 @@ scripts/            dev_postgres.sh, dev_redis.sh, run_tests.sh, load.py,
                     V6: ai_gateway_demo.py, fraud_demo.py, fraud_fairness.py,
                     train_fraud_model.py, kyc_demo.py, support_demo.py, disputes_demo.py;
                     V7: two_regions.py, region_link.py, failover.py, failover_demo.py,
-                    observability_demo.py, trace_view.py, dashboard.py
-tests/              pytest suite
+                    observability_demo.py, trace_view.py, dashboard.py;
+                    V8: gates.py, quality/ (duplication, complexity, secrets_scan,
+                    migration_safety, perf_smoke), lab.py, mutation_test.py,
+                    evaluate_ai.py, load_lab.py, chaos.py, ai_red_team.py, canary.py,
+                    bad_deploy_demo.py, release_demo/ (the bad migration), daily_ops.py,
+                    go_live_review.py
+tests/              pytest suite; V8: acceptance/ (owned by people), contracts/, proptest.py
+evals/              V8: labelled synthetic case sets and pass thresholds (owned by people)
+budgets.json        V8: performance, energy, AI cost, complexity and duplication budgets
+AGENTS.md           V8: the rules for AI coding agents in this repo
+.github/            V8: CODEOWNERS and the gates workflow (not run here)
 docs/adr/           architecture decision records, numbered like the course ADR register
                     (repo-only decisions from 0101; map in docs/adr/README.md)
 docs/performance/   measured query plans
 docs/resilience/    V7: recovery targets and measured RTO and RPO
 docs/observability/ V7: how the simulator's observability maps to OpenTelemetry and Prometheus
+docs/testing/       V8: Parts 28 to 30 material, the payday load test plan
+docs/operations/    V8: daily operations, the first hour of an incident
 ```
 
 Modules touch only their own tables and call each other through functions, so a later
@@ -786,14 +977,14 @@ gateway (ADR 0017); `tests/test_architecture.py` keeps the seams honest.
 | `X-Demo-Customer-ID` header for the support assistant; any API key holder can decide reviews through the CLI | The customer from the signed-in session; staff roles, four-eyes approval and audit for KYC and dispute decisions |
 | A lease witness in a JSON file on one machine; the failover run by a script anyone on the machine can start | A consensus store (etcd, Consul, ZooKeeper) on three or five voters in three locations, with access control; failover started by a named incident commander, logged and drilled |
 | `GET /metrics` on the public port with no key; `GET /ops/status` behind the shared API key | Metrics on an internal port or behind the scraper's credentials; operations views behind staff sign-in and roles |
-| Unit and API tests | Plus threat modelling, code review gates, dependency and container scanning, penetration testing, change management and independent model/vendor risk reviews |
+| Unit and API tests; V8: standard-library gate checkers, a scripted red team of 12 attacks, CODEOWNERS for illustrative teams | Plus threat modelling, mature scanners (secrets, dependencies, containers, SAST), branch protection enforced by the code host, an independent penetration test, change management and independent model/vendor risk reviews |
 
 The course's regulatory companion lists the US rules to check (for example GLBA, PCI DSS,
 FFIEC guidance, NYDFS Part 500). None of them is implemented here.
 
 ## Not built yet (by design)
 
-The production-readiness simulation (V8) arrives in a later checkpoint. Only the rail gateway is a separate service; open banking
+Only the rail gateway is a separate service; open banking
 consent flows and a v1 sunset plan are discussed in Part 17, not built. Balance snapshots
 are recorded as the next step for balance reads (ADR 0015) and not built. Partitioning is
 shown in the lab only. Replica lag is measured and alerted on (V7) but not used for routing (see ADR 0102).
@@ -804,7 +995,7 @@ V6: every model is simulated; no real model, embedding service, vector database,
 identity verification service, card network or MCP server is used. The mock card network
 only authorises: card holds are never captured or released by a clearing file. Dispute
 decisions record the outcome; refunds and provisional credits are not posted. Evaluation
-pipelines (Part 29) are not built; AI traces arrived in V7 (Part 31: each AI gateway call is a
+pipelines (Part 29) arrived in V8 as a runner over labelled synthetic sets; AI traces arrived in V7 (Part 31: each AI gateway call is a
 span with model, tokens and cost); cost per successful outcome
 (Part 24) is taught from the `ai_calls` numbers, not built as a feature.
 
@@ -815,6 +1006,15 @@ and Redis stay single-region. Docker Compose stays single-region (the failover r
 runs: `/metrics` is scraped by nobody, alerts are evaluated when `/ops/status` is read, and
 the dashboard is a static page. Metrics are per instance and reset on restart. Incident
 response and postmortems are taught in Part 31, not simulated.
+
+V8: the gates run locally; the CI workflow is written but not run (no runner here), and
+branch protection is the code host's job. Two acceptance scenarios are not built (a payment
+held for fraud review, an ACH payment after the cut-off). The chaos finding (payments
+dead-lettered after a short rail outage) is recorded, not fixed. The canary's load balancer
+is the script itself; there is no feature-flag service. Point-in-time restore runs on a tiny
+database on one machine. Mutation testing covers interest and the ledger's core functions
+only. The cost and carbon numbers leave out idle servers, memory, storage, network and
+embodied emissions. The red team is scripted, not a penetration test by people.
 
 ## License
 

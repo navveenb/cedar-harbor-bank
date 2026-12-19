@@ -1,4 +1,4 @@
-"""API versioning (V5): /v1 frozen, /v2 beside it, unversioned paths deprecated."""
+"""API versioning (V5): /v1 frozen, /v2 beside it, unversioned paths deprecated. V8: v2 history."""
 
 from __future__ import annotations
 
@@ -77,3 +77,20 @@ def test_v2_requires_a_currency_and_only_usd_exists(client, make_account):
     del missing["amount"]["currency"]
     for body in (missing, v2_payment(account_id, currency="EUR")):
         assert client.post("/v2/payments", json=body, headers={"Idempotency-Key": "f"}).status_code == 422
+
+
+def test_v2_history_sends_20_rows_by_default_and_v1_keeps_50(client, make_account):
+    """V8: the spec's data budget (20 rows) in v2; v1's frozen contract keeps 50."""
+    sender, receiver = make_account(1_000_000), make_account()
+    for n in range(60):
+        client.post("/v1/transfers", json=transfer_body(sender, receiver, 100 + n),
+                    headers={"Idempotency-Key": f"hist-{n}"})
+    v2 = client.get(f"/v2/accounts/{sender}/transactions")
+    v1 = client.get(f"/v1/accounts/{sender}/transactions")
+    assert v2.status_code == 200 and len(v2.json()["entries"]) == 20
+    assert len(v1.json()["entries"]) == 50
+    assert v2.json()["entries"] == v1.json()["entries"][:20]
+    more = client.get(f"/v2/accounts/{sender}/transactions", params={"limit": 100}).json()
+    assert len(more["entries"]) == 61 and more["next_before"] is None
+    assert client.get(f"/v2/accounts/{sender}/transactions", params={"limit": 201}).status_code == 422
+    assert "Deprecation" not in v2.headers and v2.headers["X-Release"] == "v8"

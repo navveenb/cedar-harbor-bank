@@ -35,7 +35,7 @@ from telemetry import tracing
 
 POSTED = "posted"
 PENDING = "pending"
-REVERSIBLE_KINDS = ("deposit", "transfer", "hold_capture")
+REVERSIBLE_KINDS = ("deposit", "transfer", "hold_capture", "interest")
 
 
 @dataclass(frozen=True)
@@ -101,6 +101,17 @@ def transfer(conn: psycopg.Connection, from_id: str, to_id: str, amount_cents: i
     """Move posted money between two accounts."""
     legs = [Leg(from_id, -amount_cents), Leg(to_id, amount_cents)]
     return post_transaction(conn, "transfer", legs, description)
+
+
+def post_interest(conn: psycopg.Connection, account_id: str, amount_cents: int,
+                  description: str) -> LedgerTransaction:
+    """V8: pay a saver's interest from the bank's interest expense account.
+
+    The amount is worked out by app/interest.py (whole cents, rounding rule
+    there); only this module writes the entries (course ADR-006).
+    """
+    legs = [Leg(accounts.INTEREST_EXPENSE_ACCOUNT_ID, -amount_cents), Leg(account_id, amount_cents)]
+    return post_transaction(conn, "interest", legs, description)
 
 
 def place_hold(conn: psycopg.Connection, account_id: str, merchant_id: str,

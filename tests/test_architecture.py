@@ -112,3 +112,26 @@ def test_only_the_fencing_module_changes_the_write_fence():
                  for path in python_files(ROOT / "app", ROOT / "services", ROOT / "scripts")
                  if writes.search(path.read_text()) and path.name != "fencing.py"]
     assert offenders == []
+
+
+# ---------------------------------------------------------------- V8: production readiness
+
+
+def test_pass_criteria_and_budgets_are_owned_by_people():
+    """Part 9: the AI agent never writes its own pass criteria. CODEOWNERS sends every
+    change to the acceptance tests, the evaluation sets and the budgets to named owners."""
+    owners = {line.split()[0]: line.split()[1:] for line in
+              (ROOT / ".github" / "CODEOWNERS").read_text().splitlines()
+              if line.strip() and not line.startswith("#")}
+    for path in ("/tests/acceptance/", "/evals/", "/budgets.json", "/app/ledger.py"):
+        assert owners.get(path) and "@cedar-harbor/platform" not in owners[path], path
+    rules = (ROOT / "AGENTS.md").read_text()
+    for rule in ("tests/acceptance/", "app/ledger.py", "whole cents", "never list", "scripts.gates"):
+        assert rule in rules, rule
+
+
+def test_corrections_and_interest_move_money_only_through_the_ledger():
+    for name in ("interest.py", "corrections.py"):
+        path = ROOT / "app" / name
+        assert "app.ledger" in imported_modules(path) or "app" in imported_modules(path)
+        assert not re.search(r"INSERT\s+INTO\s+ledger_", path.read_text(), re.I)

@@ -1,0 +1,15 @@
+{
+  "about": "Labelled SYNTHETIC card dispute cases for the disputes agent (Part 29). 'payments' are the customer's card payments (merchant, cents, channel); the last one is disputed. A complete preparation is 'ready_for_review' with every claim supported by a tool result. People own this file.",
+  "cases": [
+    {"id": "dsp-01", "statement": "I cancelled Streamly in November but was charged again.",
+     "payments": [["mrc_harbor_coffee", 450, "chip"], ["mrc_streamly", 1599, "online"], ["mrc_streamly", 1599, "online"]]},
+    {"id": "dsp-02", "statement": "I never bought anything from Gadget Hub.",
+     "payments": [["mrc_harbor_coffee", 525, "contactless"], ["mrc_gadget_hub", 18999, "online"]]},
+    {"id": "dsp-03", "statement": "I was charged twice for one coffee.",
+     "payments": [["mrc_harbor_coffee", 480, "chip"], ["mrc_harbor_coffee", 480, "chip"]]},
+    {"id": "dsp-04", "statement": "This payment is not mine. I do not know this shop.",
+     "payments": [["mrc_unknown_shop", 7450, "online"]]},
+    {"id": "dsp-05", "statement": "The streaming service kept billing me after I closed my account.",
+     "payments": [["mrc_streamly", 1599, "online"]]}
+  ]
+}

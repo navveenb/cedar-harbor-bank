@@ -13,17 +13,20 @@ through v1, and the other way round.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Header, Path, Request
+from fastapi import APIRouter, Depends, Header, Path, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
 from app import payments
-from app.api import ClientId, payment_screen, require_idempotency_key
+from app.api import (
+    HISTORY_DEFAULT_LIMIT_V2, HISTORY_MAX_LIMIT, AccountIdPath, ClientId, history_page,
+    payment_screen, require_idempotency_key,
+)
 from app.schemas import (
-    AccountId, BeneficiaryId, Description, PaymentRequest, PositiveCents,
+    AccountId, BeneficiaryId, Description, HistoryResponse, PaymentRequest, PositiveCents,
 )
 from app.security import require_api_key
 
@@ -115,3 +118,22 @@ def to_v2(v1: dict) -> dict:
         "failure_reason": v1["failure_reason"],
         "created_at": v1["created_at"], "updated_at": v1["updated_at"],
     }
+
+
+@router.get("/accounts/{account_id}/transactions", response_model=HistoryResponse)
+def get_transactions_v2(
+    account_id: AccountIdPath,
+    request: Request,
+    response: Response,
+    limit: Annotated[int, Query(ge=1, le=HISTORY_MAX_LIMIT)] = HISTORY_DEFAULT_LIMIT_V2,
+    before: Annotated[int | None, Query(ge=1, description="Entry id to page before")] = None,
+    from_date: Annotated[date | None, Query(description="First day (UTC) of a statement period")] = None,
+    to_date: Annotated[date | None, Query(description="Last day (UTC) of a statement period")] = None,
+) -> HistoryResponse:
+    """V8: history in v2 sends 20 rows unless asked for more (the spec's data budget).
+
+    The same use case as /v1 (app/reads.py), the same caching and read
+    routing; /v1 keeps its default of 50 because changing it would break v1
+    clients that page by counting rows.
+    """
+    return history_page(request, response, account_id, limit, before, from_date, to_date)

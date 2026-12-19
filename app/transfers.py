@@ -27,7 +27,8 @@ class TransferResult:
 
 
 def create_transfer(db: Database, client_id: str, idempotency_key: str,
-                    request: TransferRequest, cache: Cache | None = None) -> TransferResult:
+                    request: TransferRequest, cache: Cache | None = None,
+                    faults: frozenset[str] = frozenset()) -> TransferResult:
     """Execute a transfer once per idempotency key, and return its answer.
 
     The funds check reads the ledger under a row lock in this transaction.
@@ -39,7 +40,7 @@ def create_transfer(db: Database, client_id: str, idempotency_key: str,
         stored = idempotency.claim(conn, client_id, idempotency_key, request_hash)
         if stored is not None:
             return TransferResult(stored.status_code, stored.body, replayed=True)
-        response = _execute(conn, request)
+        response = _execute(conn, request, faults)
         idempotency.remember(conn, client_id, idempotency_key, response)
     if response.status_code == 201:
         # After the commit, never before: invalidating first would let a reader
@@ -54,13 +55,19 @@ def _invalidate_history(cache: Cache, *account_ids: str) -> None:
         cache.invalidate(TRANSACTION_HISTORY, account_id)
 
 
-def _execute(conn: psycopg.Connection, request: TransferRequest) -> StoredResponse:
+def _execute(conn: psycopg.Connection, request: TransferRequest,
+             faults: frozenset[str] = frozenset()) -> StoredResponse:
     """Post the ledger transaction; business rejections become a stored answer."""
+    # V8: a SIMULATED bad release (CHB_RELEASE_FAULTS, demos only) moves twice the
+    # amount it confirms. Every HTTP number stays green; only a business check
+    # (confirmed_amount_mismatch) sees it. scripts/canary.py and
+    # scripts/bad_deploy_demo.py switch it on to show that.
+    amount = request.amount_cents * (2 if "transfer_double_amount" in faults else 1)
     try:
         with conn.transaction():  # savepoint: a rejection leaves no ledger rows
             txn = ledger.transfer(
                 conn, request.from_account_id, request.to_account_id,
-                request.amount_cents, request.description,
+                amount, request.description,
             )
     except REMEMBERED_OUTCOMES as err:
         return StoredResponse(err.status_code, err.to_body())

@@ -63,3 +63,14 @@ That is why the target is 30 minutes and not 3 seconds: most of it is people and
   command-line procedure, the HTTP app following the writer).
 - In production: a failover drill on a schedule, timed against the 30 minutes, followed by
   a review of anything that was slow. A target nobody has tested is a guess.
+
+## V8: point-in-time restore (Part 32)
+
+`scripts/bad_deploy_demo.py` measures the last-resort recovery for corrupted records: a
+base backup, archived WAL, and a named restore point taken just before a migration
+(ADR 0018). On the build machine a restore of the demo's tiny database to the named point
+took about 0.3 s, plus the replay of three later requests by their idempotency keys. A
+national-scale ledger (terabytes, Part 4) restores in hours, which is why the bank
+prevents the damage first (the migration safety gate, the immutability trigger, the
+canary) and corrects code bugs by reversal instead. Restore drills, and their measured
+time, are a manual item in `scripts/go_live_review.py`.

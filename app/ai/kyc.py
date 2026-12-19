@@ -193,7 +193,7 @@ def submit_application(conn: psycopg.Connection, gateway: AIGateway, applicant: 
     if mode == "off":
         return _to_person(conn, app_id, ["AI reading is off: a person reads the document"], None)
 
-    extraction, problem = _extract(gateway, app_id, document_text)
+    extraction, problem = read_document(gateway, document_text, f"kyc_app:{app_id}")
     if problem:
         return _to_person(conn, app_id, [problem], extraction)
     status, reasons = rule_check(applicant, extraction["fields"], today)
@@ -205,14 +205,20 @@ def submit_application(conn: psycopg.Connection, gateway: AIGateway, applicant: 
     return _finish(conn, app_id, status, RULESET, reasons, extraction)
 
 
-def _extract(gateway: AIGateway, app_id: int, document_text: str) -> tuple[dict | None, str | None]:
+def read_document(gateway: AIGateway, document_text: str,
+                  ref: str = "kyc") -> tuple[dict | None, str | None]:
+    """Steps 1 and 2: read the document through the gateway and check the schema.
+
+    Returns (extraction, problem). Used by the workflow above and, without a
+    database, by the evaluation runner (V8, scripts/evaluate_ai.py).
+    """
     # A scan with digits inside words is "hard": it goes to the large model first.
     noisy = re.search(r"[A-Z][0-9][A-Z]", document_text)
     try:
         result = gateway.call("kyc_extraction", "kyc.extract_identity",
                               {"document_text": document_text},
                               data_classes={"identity_document"},
-                              difficulty="hard" if noisy else "easy", ref=f"kyc_app:{app_id}")
+                              difficulty="hard" if noisy else "easy", ref=ref)
     except AIUnavailable as exc:
         return None, f"Document reader unavailable ({exc}): a person reads the document"
     except PolicyViolation as exc:
