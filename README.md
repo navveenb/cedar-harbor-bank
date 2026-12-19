@@ -1018,5 +1018,4 @@ embodied emissions. The red team is scripted, not a penetration test by people.
 
 ## License
 
-No license has been chosen yet. The course owner will choose one before the repo is
-published; until then there is no LICENSE file.
+MIT License. Copyright (c) 2026 Navveen Balani. See [LICENSE](LICENSE).
