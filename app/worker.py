@@ -20,6 +20,12 @@ Settings (environment variables, all optional):
     CHB_RAIL_FAILURE_RATE    share of rail calls that fail (0.0 to 1.0)
     CHB_RAIL_DUPLICATE_RATE  share of rail outcomes delivered twice (0.0 to 1.0)
 
+    V7 (Parts 26 and 31):
+    CHB_TRACES_PATH          append this worker's spans to a file (JSON lines)
+    CHB_REGION_DATABASE_URLS "east=URL,west=URL", with CHB_WITNESS_PATH and
+                             CHB_LEASE_TTL_S: follow the writer region (app/fencing.py)
+    CHB_WORKER_RECONCILE_EVERY_S  how often reconcile runs (default 30)
+
 Run several workers to process faster: SKIP LOCKED keeps them off each
 other's rows. The batch size is also a simple form of backpressure towards
 the rail: a worker never has more than one batch in flight, however long the
@@ -38,13 +44,14 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
-from app import outbox, payment_saga, payments
+from app import fencing, outbox, payment_saga, payments
 from app.ai import disputes
 from app.ai.gateway import AIGateway, build_gateway
 from app.db import Database
 from app.observability import configure_logging, log_event
 from app.rail_client import HttpRailClient
 from app.rails import MockRail, RailBehaviour
+from telemetry import tracing
 
 Handler = Callable[[outbox.Event], None]
 
@@ -96,14 +103,24 @@ class Worker:
                 stop.wait(idle_sleep_s * 4)
 
     def _process(self, event: outbox.Event) -> None:
+        # V7: a consumer span, child of the span that wrote the event (its traceparent).
+        with tracing.span(f"worker {event.topic}", tracing.CONSUMER, parent=event.traceparent,
+                          attributes={"messaging.destination.name": event.topic,
+                                      "messaging.message.id": str(event.event_id),
+                                      "chb.outbox.attempt": event.attempts}) as span:
+            self._handle(event, span)
+
+    def _handle(self, event: outbox.Event, span: tracing.Span) -> None:
         handler = self.handlers.get(event.topic)
         try:
             if handler is None:
                 raise outbox.PoisonEvent(f"no consumer for topic {event.topic!r}")
             handler(event)
         except outbox.PoisonEvent as exc:
+            span.record_error(exc)
             self._dead_letter(event, f"poison: {exc}")
         except Exception as exc:  # noqa: BLE001 - any failure: retry later or give up
+            span.record_error(exc)
             error = f"{type(exc).__name__}: {exc}"
             if event.attempts >= self.max_attempts:
                 self._dead_letter(event, error)
@@ -118,6 +135,8 @@ class Worker:
         else:
             with self.db.primary.connection() as conn:
                 outbox.mark_done(conn, event)
+            log_event("event processed", topic=event.topic, event_id=str(event.event_id),
+                      attempt=event.attempts)
 
     def _dead_letter(self, event: outbox.Event, error: str) -> None:
         with self.db.primary.connection() as conn:
@@ -150,7 +169,12 @@ def main() -> None:
     conninfo = os.environ["CHB_DATABASE_URL"]
     configure_logging(os.environ.get("CHB_LOG_LEVEL", "INFO").upper(),
                       os.environ.get("CHB_WORKER_ID", "worker"))
-    db = Database(conninfo, pool_size=4)
+    # V7: spans to CHB_TRACES_PATH (JSON lines) when it is set.
+    tracing.configure("bank-worker", tracing.exporter_from_env(os.environ.get("CHB_TRACES_PATH")))
+    # V7: with CHB_REGION_DATABASE_URLS and CHB_WITNESS_PATH, follow the writer region
+    # (use the rail gateway then: the V4 in-process mock rail writes without a token).
+    router = fencing.router_from_env()
+    db = Database(conninfo, pool_size=4, router=router)
     gateway_url = os.environ.get("CHB_RAIL_GATEWAY_URL")
     if gateway_url:  # V5: the rail gateway service
         rail = HttpRailClient(gateway_url, os.environ["CHB_RAIL_GATEWAY_KEY"],
@@ -165,12 +189,13 @@ def main() -> None:
         rail = build_mock_rail(db, conninfo, behaviour)
         rail_name = f"in-process mock {behaviour}"
     gateway = build_gateway(conninfo, os.environ.get("CHB_AI_PROVIDERS_DOWN", ""),
-                            os.environ.get("CHB_AI_FAULTS", ""))
+                            os.environ.get("CHB_AI_FAULTS", ""), router=router)
     worker = Worker(db, payment_handlers(db, rail) | ai_handlers(db, gateway),
                     worker_id=os.environ.get("CHB_WORKER_ID") or f"worker-{os.getpid()}",
                     batch_size=int(os.environ.get("CHB_WORKER_BATCH", "10")),
                     max_attempts=int(os.environ.get("CHB_WORKER_MAX_ATTEMPTS", "6")),
-                    periodic=lambda: payment_saga.reconcile(db, rail, older_than_s=60))
+                    periodic=lambda: payment_saga.reconcile(db, rail, older_than_s=60),
+                    periodic_every_s=float(os.environ.get("CHB_WORKER_RECONCILE_EVERY_S", "30")))
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())

@@ -66,3 +66,22 @@ def test_history_falls_back_to_primary_when_replica_is_down(client_for, make_acc
     assert health.status_code == 200  # still serving: the primary is fine
     assert health.json()["status"] == "degraded"
     assert health.json()["databases"]["replica"] == "unreachable"
+
+
+def test_a_failing_replica_trips_a_breaker_and_is_skipped(clean_db):
+    """V7: after 3 failed replica connections, history reads stop waiting for it for 10 s."""
+    from app.circuit_breaker import OPEN
+    from app.db import PRIMARY, Consistency, Database
+
+    db = Database(clean_db, 2, replica_url="postgresql://postgres@127.0.0.1:1/nowhere")
+    for _ in range(3):
+        with db.read(Consistency.EVENTUAL) as read:
+            assert read.source == PRIMARY
+    assert db.replica_breaker.state == OPEN
+
+    def must_not_be_called():
+        raise AssertionError("the replica was tried while the breaker is open")
+    db.replica.connection = must_not_be_called
+    with db.read(Consistency.EVENTUAL) as read:
+        assert read.source == PRIMARY
+    db.close()

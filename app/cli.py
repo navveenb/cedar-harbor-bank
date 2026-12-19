@@ -16,6 +16,9 @@ V6 (AI, all models SIMULATED):
     python -m app.cli dispute-log ID           # a dispute case: deadlines, steps, case file
     python -m app.cli dispute-decide ID --reviewer NAME --decision accept_claim|deny_claim
     python -m app.cli compliance-summary ACCOUNT_ID
+
+V7: with CHB_REGION_DATABASE_URLS and CHB_WITNESS_PATH set, every command except
+migrate connects to the current writer region and carries its fencing token.
 """
 
 from __future__ import annotations
@@ -26,9 +29,10 @@ import os
 import random
 
 import psycopg
+from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
 
-from app import accounts, ledger, outbox, payments
+from app import accounts, fencing, ledger, outbox, payments
 from app.ai import compliance, disputes, fraud, gateway, kyc
 from app.db import apply_schema
 
@@ -102,6 +106,12 @@ def main() -> None:
     args = parser.parse_args()
 
     conninfo = os.environ["CHB_DATABASE_URL"]
+    router = fencing.router_from_env()
+    if router is not None and args.command != "migrate":
+        # V7: two regions. Connect to the writer and carry its fencing token.
+        _, url, token = router.current()
+        conninfo = make_conninfo(url, options=f"-c chb.fence_epoch={token.epoch}"
+                                              f" -c chb.lease_until={token.lease_until!r}")
     if args.command == "migrate":
         apply_schema(conninfo)
         print("schema applied")

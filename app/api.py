@@ -39,7 +39,8 @@ webhook_router = APIRouter()
 
 # Paths served without a version prefix are the V1-V4 contract: kept working,
 # marked deprecated, and pointing at their /v1 successor (V5, ADR 0017).
-VERSIONED_PREFIXES = ("/v1/", "/v2/", "/health", "/docs", "/openapi.json", "/redoc")
+VERSIONED_PREFIXES = ("/v1/", "/v2/", "/health", "/docs", "/openapi.json", "/redoc",
+                      "/metrics", "/ops/")
 
 
 def install_deprecation_headers(app: FastAPI) -> None:
@@ -77,6 +78,13 @@ def health(request: Request) -> JSONResponse:
             "instance": request.app.state.settings.instance_name,
             "databases": databases,
             "cache": cache}
+    router = getattr(request.app.state, "router", None)
+    if router is not None:  # V7: which region writes, under which epoch
+        try:
+            region, _, token = router.current()
+            body["writer"] = {"region": region, "epoch": token.epoch}
+        except Exception as exc:  # noqa: BLE001 - e.g. a failover in progress
+            body["writer"] = {"region": None, "reason": str(exc)}
     return JSONResponse(body, status_code=200 if primary_ok else 503)
 
 

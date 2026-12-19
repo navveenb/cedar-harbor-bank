@@ -40,6 +40,7 @@ import psycopg
 
 from app.ai import models
 from app.ai.models import MODELS, PROVIDERS, Simulation
+from telemetry import tracing
 
 logger = logging.getLogger("cedar_harbor")
 
@@ -169,9 +170,13 @@ class PostgresCallLog:
     """The ai_calls table. Its own two connections, so logging never waits for
     (or deadlocks with) a request that already holds one from the main pool."""
 
-    def __init__(self, conninfo: str) -> None:
+    def __init__(self, conninfo: str | None, router=None) -> None:
         from app.db import ConnectionPool  # local import keeps this module light for demos
-        self.pool = ConnectionPool(conninfo, size=2, timeout_s=2.0)
+        if router is not None:  # V7: several regions; write where the writer is, with a token
+            from app.fencing import FencedPool
+            self.pool: ConnectionPool = FencedPool(router, size=2, timeout_s=2.0)
+        else:
+            self.pool = ConnectionPool(conninfo, size=2, timeout_s=2.0)
 
     def record(self, entry: CallRecord) -> None:
         try:
@@ -208,6 +213,31 @@ class AIGateway:
 
     def call(self, use_case: str, task: str, payload: dict, *, data_classes: set[str],
              difficulty: str = "auto", ref: str = "") -> AIResult:
+        """V7: each call is a client span ("AI trace"): use case, model, tokens, cost,
+        and one event per model tried. Attribute names follow OpenTelemetry's GenAI
+        conventions where one exists (gen_ai.*); cost is ours (chb.ai.*). Never the prompt."""
+        with tracing.span(f"ai {task}", tracing.CLIENT,
+                          attributes={"chb.ai.use_case": use_case,
+                                      "gen_ai.operation.name": task}) as span:
+            try:
+                result = self._call(use_case, task, payload, data_classes=data_classes,
+                                    difficulty=difficulty, ref=ref)
+            except AIUnavailable as exc:
+                for model, outcome in exc.attempts:
+                    span.add_event("attempt", model=model, outcome=outcome)
+                span.set_attribute("chb.ai.fallback", exc.fallback)
+                raise
+            for model, outcome in result.attempts:
+                span.add_event("attempt", model=model, outcome=outcome)
+            span.set_attribute("gen_ai.request.model", result.model)
+            span.set_attribute("gen_ai.usage.input_tokens", result.tokens_in)
+            span.set_attribute("gen_ai.usage.output_tokens", result.tokens_out)
+            span.set_attribute("chb.ai.usd_micros", result.spent_usd_micros)
+            span.set_attribute("chb.ai.energy_mwh", result.energy_mwh)
+            return result
+
+    def _call(self, use_case: str, task: str, payload: dict, *, data_classes: set[str],
+              difficulty: str = "auto", ref: str = "") -> AIResult:
         policy = self.policies.get(use_case)
         if policy is None:
             raise PolicyViolation(f"no AI policy for use case {use_case!r}")
@@ -283,10 +313,12 @@ class AIGateway:
         return None
 
 
-def build_gateway(database_url: str | None, providers_down: str = "", faults: str = "") -> AIGateway:
+def build_gateway(database_url: str | None, providers_down: str = "", faults: str = "",
+                  router=None) -> AIGateway:
     """The app's gateway: logs to ai_calls when there is a database, else to memory."""
     sim = Simulation(down=_names(providers_down), faults=_names(faults))
-    log: CallLog = PostgresCallLog(database_url) if database_url else MemoryCallLog()
+    log: CallLog = (PostgresCallLog(database_url, router) if database_url or router
+                    else MemoryCallLog())
     return AIGateway(log, sim)
 
 

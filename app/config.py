@@ -32,11 +32,26 @@ class Settings:
     fraud_payments_mode: str = "shadow"          # off or shadow (app/ai/fraud.py)
     fraud_feature_max_age_s: int = 26 * 3600     # older batch features: rules decide alone
     kyc_ai_mode: str = "assist"                  # off, shadow or assist (app/ai/kyc.py)
+    # V7 (Part 26): more than one region. "east=URL,west=URL" plus the witness
+    # file that holds the writer's lease (app/fencing.py). With both set, the
+    # app writes wherever the witness says and stamps every write with a token.
+    region_database_urls: str = ""
+    witness_path: str | None = None
+    lease_ttl_s: float = 10.0
+    # V7 (Part 31): observability. Spans go to this file (JSON lines) when set.
+    traces_path: str | None = None
+    ops_stuck_after_s: float = 900.0          # a payment pending longer is "stuck"
+    ops_duplicate_window_s: float = 600.0     # same payment twice within this: flagged
     client_id: str = "demo-client"
     db_pool_size: int = 10
     log_level: str = "INFO"
     # Shown in logs and the X-Served-By header, so you can watch the load balancer.
     instance_name: str = field(default_factory=socket.gethostname)
+
+    def region_urls(self) -> dict[str, str]:
+        """{"east": url, "west": url} from CHB_REGION_DATABASE_URLS; empty for one region."""
+        pairs = [part.split("=", 1) for part in self.region_database_urls.split(",") if "=" in part]
+        return {name.strip(): url.strip() for name, url in pairs}
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -53,6 +68,12 @@ class Settings:
             fraud_payments_mode=_choice("CHB_FRAUD_PAYMENTS_MODE", "shadow", ("off", "shadow")),
             fraud_feature_max_age_s=int(os.environ.get("CHB_FRAUD_FEATURE_MAX_AGE_S", "93600")),
             kyc_ai_mode=_choice("CHB_KYC_AI_MODE", "assist", ("off", "shadow", "assist")),
+            region_database_urls=os.environ.get("CHB_REGION_DATABASE_URLS", ""),
+            witness_path=os.environ.get("CHB_WITNESS_PATH") or None,
+            lease_ttl_s=float(os.environ.get("CHB_LEASE_TTL_S", "10")),
+            traces_path=os.environ.get("CHB_TRACES_PATH") or None,
+            ops_stuck_after_s=float(os.environ.get("CHB_OPS_STUCK_AFTER_S", "900")),
+            ops_duplicate_window_s=float(os.environ.get("CHB_OPS_DUPLICATE_WINDOW_S", "600")),
             client_id=os.environ.get("CHB_CLIENT_ID", "demo-client"),
             db_pool_size=int(os.environ.get("CHB_DB_POOL_SIZE", "10")),
             log_level=os.environ.get("CHB_LOG_LEVEL", "INFO").upper(),

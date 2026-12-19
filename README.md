@@ -18,7 +18,7 @@ of the course, so you can see exactly what changed and why.
 | `v4` | Asynchronous payments | 16 | Done |
 | `v5` | Service extraction | 17 | Done |
 | `v6` | AI integration (all models simulated) | 19 to 23 | Done |
-| `v7` | Resilience and observability | 26, 31 | Planned |
+| `v7` | Resilience and observability | 26, 31 | Done |
 | `v8` | Production-readiness simulation | 32 | Planned |
 
 Switch with `git checkout v1`, `git checkout v2` and so on (and back with `git checkout main`).
@@ -361,6 +361,142 @@ rules, or `CHB_AI_FAULTS=support_hallucinates` to watch the grounding check. Dis
 opened over HTTP are prepared by the worker (`python3 -m app.worker`). Stop background
 processes by their process ids.
 
+## What V7 adds (Parts 26 and 31: resilience and observability)
+
+### Part 26: two regions, failover, and the split brain we prevent (ADR 0026)
+
+> **Two regions on one machine.** Two real PostgreSQL 16 servers ("East", the primary, and
+> "West", a streaming standby) run here. The distance between them is SIMULATED: West
+> streams East's write-ahead log through a small relay that adds 15 ms each way and can be
+> cut (`scripts/region_link.py`). The lease witness is a JSON file, standing in for a
+> consensus store (etcd, Consul, ZooKeeper) that a real bank runs on three or five voters in
+> three locations.
+
+- **Recovery targets written down** (`docs/resilience/recovery-targets.md`): move money
+  RTO 30 minutes and RPO 0 (Part 3), with the measured simulator numbers next to them.
+- **Two regions** (`scripts/two_regions.py`): `up`, `status`, `crash east`, `down`; East
+  with fencing switched on at epoch 1, West built with `pg_basebackup`, asynchronous or
+  synchronous (`--sync`) replication.
+- **One writer region at a time** (`app/fencing.py`):
+  - a **lease** in the witness (region, epoch, end time), renewed only while the witness can
+    be reached, so a cut-off region stops on its own when the lease runs out;
+  - an **epoch** (fencing token) raised by every failover;
+  - a **trigger on every table** (`check_write_fence` in `app/schema.sql`) that refuses a
+    write whose token has the wrong epoch or an expired lease, or that reaches a fenced
+    database. The app's pool (`FencedPool`) stamps every connection with the token and
+    follows the witness to the new writer. A database without a `write_fence` row (V1 to
+    V6, every other test) writes as before.
+- **The failover procedure as a script** (`scripts/failover.py`): revoke the lease; fence the
+  old primary if it can be reached (fence row, read-only by default so a restart cannot undo
+  it, then stop it); wait out the old lease; promote the standby; raise its epoch; grant it
+  the lease; apps follow. Each step is timed. `--unsafe-skip-fencing` (demo only) shows what
+  goes wrong without it.
+- **The failure segment, both ways** (`scripts/failover_demo.py`): without fencing, East
+  and West both accept $500 from a $600 account; with it, East's last write lands before
+  West gets the lease, and the database refuses a paused process's old token.
+- **RTO and RPO measured** for asynchronous and synchronous replication, and the $500
+  retry across a failover (one debit).
+- **The app in two regions**: set `CHB_REGION_DATABASE_URLS="east=URL,west=URL"`,
+  `CHB_WITNESS_PATH` and `CHB_LEASE_TTL_S`. Responses carry `X-Primary-Region`; `/health`
+  shows `"writer": {"region": ..., "epoch": ...}`; a write refused by the fence or during a
+  failover answers `503 write_fenced` with `Retry-After: 1` (nothing was written; retry with
+  the same Idempotency-Key). The worker follows the writer the same way.
+- **A circuit breaker for the read replica** (`app/db.py`, promised in ADR 0102): after 3
+  failed connections, history reads skip the replica for 10 s.
+
+Measured in the simulator (one run; illustrative, your machine will differ):
+
+| Replication | Transfer P99 | Acknowledged writes lost | RPO | RTO |
+|---|---|---|---|---|
+| Asynchronous | 4.4 ms | 214 | 0.52 s | 3.2 s |
+| Synchronous | 38.1 ms | 0 | 0 s | 2.7 s |
+
+What it costs: one cross-region round trip on every commit (synchronous); writes that wait
+while the regions cannot talk (consistency over availability); a second region's servers
+mostly idle; a witness that must itself survive a region loss; drills and people. What is
+simulated: the distance, the witness, the region loss (a killed server and a cut relay). Not
+built: failback (rebuilding the old primary as a standby), two synchronous standbys
+(`ANY 1 (...)`), read replicas in both regions, the rail gateway's own data in two regions.
+
+### Part 31: observability and SRE
+
+> **No OpenTelemetry or Prometheus package is installed.** `telemetry/` is a small shared
+> library (used by the bank and the rail gateway) that follows the same models: spans with
+> W3C `traceparent` propagation, counters, gauges and histograms in the Prometheus text
+> format. `docs/observability/README.md` maps each piece to OpenTelemetry.
+
+- **Structured logs with ids**: every JSON log line carries `request_id`, `trace_id` and
+  `span_id`; responses carry `X-Request-ID` and `X-Trace-ID`.
+- **Traces across processes**: one payment is one trace through the API request, the ledger
+  hold, the outbox (the `traceparent` column), the worker, the rail client, the rail
+  gateway, its signed webhook back to the bank, the worker again and the capture. AI gateway
+  calls are spans with model, tokens, cost and each model tried. Spans go to
+  `CHB_TRACES_PATH` (JSON lines, shared by all processes); `python3 -m scripts.trace_view`
+  draws a waterfall.
+- **Metrics** (`GET /metrics`, Prometheus text, no customer ids): requests by SLI group,
+  route and status class; latency histograms (P50, P95, P99 estimated from buckets, with
+  boundaries at the SLO thresholds); errors by kind; cache hits and misses; and, read from
+  the database, queue depth, dead letters, replica lag, AI calls and cost today.
+- **SLIs, SLOs and error budgets** (`app/slo.py`): move money 99.95% and 99% within 2 s;
+  balance reads 99.95% and 99% within 300 ms; budget used, budget left, burn rate.
+- **Business checks** (`app/business_checks.py`): unbalanced ledger transactions, payments
+  whose status and hold disagree, payments stuck pending, possible duplicate payments
+  (two keys), and **accepted but failed**: a 2xx answer whose banking transaction did not
+  complete.
+- **Alert rules** (`app/alerts.py`): warn and page thresholds per signal, with the first
+  runbook step. Burn rate pages at 14.4 and warns at 6; correctness pages on the first case.
+- **`GET /ops/status`** (API key): metrics, SLOs, checks and alerts in one JSON answer.
+- **A simulated production dashboard** (`scripts/dashboard.py`): one static HTML page from
+  `/ops/status`, or a terminal view.
+
+New settings (all optional): `CHB_TRACES_PATH`, `CHB_OPS_STUCK_AFTER_S` (900),
+`CHB_OPS_DUPLICATE_WINDOW_S` (600), `CHB_REGION_DATABASE_URLS`, `CHB_WITNESS_PATH`,
+`CHB_LEASE_TTL_S` (10), `CHB_WORKER_RECONCILE_EVERY_S` (30). New table `write_fence`; new
+column `outbox_events.traceparent`. Endpoints `GET /metrics`, `GET /ops/status`.
+
+What it costs: a span per step and a file write per span (a real system batches to a
+collector), one extra round trip per connection in multi-region mode (the token), business
+checks that query the primary (cheap, but run them on a schedule, not per request), and
+alerts that someone must own. Simulated: no Prometheus, collector, tracing backend or pager
+runs; metrics are per instance and reset on restart.
+
+### Try it (V7)
+
+```bash
+python3 -m scripts.failover_demo        # Part 26: five scenes, about 25 s, needs initdb/pg_ctl
+
+bash scripts/dev_postgres.sh start
+export CHB_DATABASE_URL="$(bash scripts/dev_postgres.sh url)"
+python3 -m scripts.observability_demo   # Part 31: three processes, SLOs, checks, about 10 s
+                                        # (creates its own database cedar_harbor_obs_demo)
+python3 -m scripts.trace_view /tmp/chb-observability/traces.jsonl
+python3 -m scripts.dashboard --json /tmp/chb-observability/status.json --terminal
+# open /tmp/chb-observability/dashboard.html in a browser
+```
+
+The failover by hand, the way an operator runs it:
+
+```bash
+python3 -m scripts.two_regions up --sync --lease-ttl-s 5   # prints the settings below
+export CHB_REGION_DATABASE_URLS="east=postgresql://postgres@127.0.0.1:54341/cedar_harbor,west=postgresql://postgres@127.0.0.1:54342/cedar_harbor"
+export CHB_WITNESS_PATH=/tmp/chb-regions/witness.json CHB_LEASE_TTL_S=5
+export CHB_DATABASE_URL=postgresql://postgres@127.0.0.1:54341/cedar_harbor
+export CHB_API_KEY="pick-a-long-random-string"
+python3 -m app.cli seed --customers 10
+uvicorn app.main:create_app --factory --port 8000 --no-access-log &
+curl -s localhost:8000/health                       # "writer": {"region": "east", "epoch": 1}
+
+python3 -m scripts.two_regions crash east           # East is gone
+python3 -m scripts.failover --to west --old-primary-unreachable
+curl -s localhost:8000/health                       # "writer": {"region": "west", "epoch": 2}
+python3 -m scripts.two_regions status
+kill %1; python3 -m scripts.two_regions down
+```
+
+With these settings the CLI follows the writer too (`python3 -m app.cli seed --customers 10`
+before or after the failover). With the server running, `curl -s localhost:8000/metrics`
+and `python3 -m scripts.dashboard --url http://127.0.0.1:8000` work against it.
+
 ## Run it locally (no Docker)
 
 Needs Python 3.11+ and PostgreSQL 14+ binaries (`initdb`, `pg_ctl`) on the machine.
@@ -444,7 +580,11 @@ This starts:
 
 plus a one-off `migrate` job (schema, synthetic customers and their fraud features on the
 primary). V6 adds no container: the AI use cases run inside the app instances and the worker
-(which also runs the disputes agent), with SIMULATED models. The API is on
+(which also runs the disputes agent), with SIMULATED models. V7 adds a `traces` volume:
+the app instances, the worker and the rail gateway write their spans to
+`/srv/traces/spans.jsonl` (`docker compose exec app1 python -m scripts.trace_view
+/srv/traces/spans.jsonl`); `GET /metrics` and `GET /ops/status` answer through the load
+balancer. The two-region failover is not in Compose. The API is on
 http://127.0.0.1:8080. Watch `X-Served-By` alternate between `app1` and `app2`.
 Try `docker compose stop app1` and keep sending requests.
 
@@ -464,6 +604,10 @@ Or point pytest at any empty PostgreSQL database you can drop schemas in:
 `CHB_TEST_DATABASE_URL=postgresql://... python3 -m pytest`. Tests that need a real replica
 read `CHB_TEST_REPLICA_URL` and are skipped without it. Tests that need Redis start their own
 `redis-server` on a free port and stop it at the end (skipped if the binary is missing).
+V7's two-region tests build their own pair of PostgreSQL servers on free ports under /tmp
+with `initdb` and `pg_basebackup` and delete them at the end (skipped without the
+binaries); two V7 tests also create and drop a scratch database on the test server
+(`chb_test_west`, `chb_test_obs_demo`).
 
 | File | What it proves |
 |---|---|
@@ -473,7 +617,7 @@ read `CHB_TEST_REPLICA_URL` and are skipped without it. Tests that need Redis st
 | `tests/test_concurrency.py` | Simultaneous withdrawals cannot overdraw; opposite transfers do not deadlock |
 | `tests/test_transfers_api.py` | Idempotency replay and conflict, validation (integer cents only), unknown accounts, API key |
 | `tests/test_api_basics.py` | Health, request ids, balances, history pagination, JSON logs |
-| `tests/test_read_routing.py` | Balances read from the primary, history from the replica; money decisions never touch the replica; fallback when the replica is down |
+| `tests/test_read_routing.py` | Balances read from the primary, history from the replica; money decisions never touch the replica; fallback when the replica is down; V7: a failing replica trips a breaker and is skipped |
 | `tests/test_replica.py` | Against a real streaming replica: history served from it; with replay paused (lag), the balance is still correct and only the history is stale |
 | `tests/test_stateless.py` | Two real app processes: one dies after a $500 transfer, the retry on the other is a replay, debited once |
 | `tests/test_cache_rules.py` | V3: balances, funds checks and idempotency answers can never be cached; a balance read makes no cache call; a cache full of fake balances changes no money decision; the wrong-balance demo |
@@ -487,7 +631,7 @@ read `CHB_TEST_REPLICA_URL` and are skipped without it. Tests that need Redis st
 | `tests/test_rail_client.py` | V5: each network failure mapped to "not accepted", "unknown" or "invalid"; the breaker stops calls |
 | `tests/test_circuit_breaker.py` | V5: closed, open, half-open with one trial, with a fake clock |
 | `tests/test_api_versions.py` | V5: v1 contract frozen, deprecation headers, v2 shape, one payment readable through both versions, one idempotency key across versions |
-| `tests/test_architecture.py` | V5: only the ledger module writes ledger tables; the gateway and the bank do not reach into each other. V6: nothing in `app/ai` can move money or write outside its own tables; only the AI gateway runs a model |
+| `tests/test_architecture.py` | V5: only the ledger module writes ledger tables; the gateway and the bank do not reach into each other. V6: nothing in `app/ai` can move money or write outside its own tables; only the AI gateway runs a model. V7: `telemetry/` imports neither service; only `app/fencing.py` changes the write fence |
 | `tests/test_services_e2e.py` | V5: the bank and the gateway as real processes over real HTTP (runs `scripts/saga_demo.py`) |
 | `tests/test_ai_gateway.py` | V6: routing by difficulty, fallback on outage and timeout (still billed), identity data never sent to a provider that keeps prompts, data classes and card or social security numbers refused, token and daily budget limits, the call log holds costs but no customer data, append-only |
 | `tests/test_fraud.py` | V6: the model file is what the training code produces; approve, review and decline with plain-word reasons; **the model is unavailable** (rules decide alone); slow model; stale features; hard rules; **an LLM never authorises a payment**; idempotent authorisations; shadow scoring of payments never affects them; the fairness check |
@@ -495,6 +639,10 @@ read `CHB_TEST_REPLICA_URL` and are skipped without it. Tests that need Redis st
 | `tests/test_support_assistant.py` | V6: answers with citations; **never from a document the customer may not see** (permissions before ranking); own letters only; weak grounding and invented sentences hand over to a person; the semantic cache for public FAQ questions only; card numbers never sent |
 | `tests/test_disputes_agent.py` | V6: the agent prepares and a person decides; **unsupported evidence** is caught; never-list tools refused; read-only tools even when buggy; step and cost limits; resume after a crash; deadlines from rules only; Reg E deadline rules; the worker runs cases from the outbox; compliance summaries are a fixed workflow with one model call |
 | `tests/test_ai_demos.py` | V6: every AI demo runs and shows what the course says it shows |
+| `tests/test_fencing.py` | V7 (Part 26): the lease waits out the old holder, revoke stops renewals, an old epoch cannot renew, a partitioned app keeps its lease only until it runs out; the database refuses a missing, stale or expired token and a fenced database; every table is fenced; the pool repoints to the new writer; a fenced write answers 503 and the retry is safe |
+| `tests/test_failover.py` | V7 (Part 26), two real PostgreSQL servers: the failover steps in order and the app repointed; **two regions accept conflicting writes** without fencing, and not with it; RPO and RTO of a lost region, asynchronous (writes lost) and synchronous (none lost, slower commits); the $500 retry across a failover; the command-line procedure; the HTTP app following the writer |
+| `tests/test_observability.py` | V7 (Part 31): W3C traceparent; spans, errors and log lines with trace ids; one payment is one trace across the API, worker, rail gateway and webhook; AI calls as spans; histogram percentiles; `/metrics` with no customer ids; error budget and burn rate arithmetic; SLOs from request metrics; alert levels; **a 202 can still be a failed payment**; stuck payments and duplicates; unreconciled and unbalanced books; the dashboard renders |
+| `tests/test_v7_demos.py` | V7: the observability demo runs across three real processes and shows the green API next to the failed business check |
 
 Exercises:
 
@@ -524,6 +672,17 @@ Exercises:
 - (V6) In `app/ai/disputes.py`, add a tool `issue_provisional_credit`. What stops it, and
   where? Then remove `SET TRANSACTION READ ONLY` and run
   `tests/test_disputes_agent.py::test_tools_run_read_only_even_if_one_has_a_bug`.
+
+- (V7) In `scripts/failover.py`, remove the "wait out the old lease" step and run
+  `bash scripts/run_tests.sh tests/test_failover.py -k fencing`. What stops the failover?
+  Then make `_grant` pass `wait_out_old_lease=False`: what does Alice's account look like
+  in each region? (ADR 0026)
+- (V7) In `app/schema.sql`, `check_write_fence`, delete the lease check
+  (`token_until <= ...`) and run `bash scripts/run_tests.sh tests/test_fencing.py`. Which
+  process could now write after its lease ran out?
+- (V7) In `app/business_checks.py`, change `accepted_but_failed` to count only dead letters.
+  Run `bash scripts/run_tests.sh tests/test_observability.py`: which customers would no
+  longer be told their payment failed?
 
 ## Load test
 
@@ -569,6 +728,12 @@ app/
   security.py       demo API key check
   observability.py  JSON logs, request ids, safe error answers
   errors.py         domain errors and their HTTP codes
+  fencing.py        V7: the lease witness, the region router, the fenced pool, the fence
+  monitoring.py     V7: what the bank measures; GET /ops/status's content
+  slo.py            V7: SLOs, error budgets, burn rates
+  business_checks.py  V7: is the money right? (accepted but failed, stuck, duplicates ...)
+  alerts.py         V7: warn and page rules with their first runbook step
+  api_ops.py        V7: GET /metrics, GET /ops/status
   cli.py            migrate, seed, queue, dead-letters, replay-dead-letter, payment-log;
                     V6: ai-usage, fraud-features, kyc-queue, kyc-decide, dispute-log,
                     dispute-decide, compliance-summary
@@ -585,16 +750,21 @@ app/
     disputes.py     the fenced disputes agent
     compliance.py   compliance case summaries: a fixed workflow
 services/rail_gateway/  the extracted rail gateway service and its MOCK network (V5)
+telemetry/          V7: shared tracing (spans, W3C traceparent) and metrics (Prometheus model)
 deploy/nginx/       load balancer configuration
 deploy/postgres/    replication setup for the primary and the replica
 scripts/            dev_postgres.sh, dev_redis.sh, run_tests.sh, load.py,
                     perf_lab.py, wrong_balance_demo.py, payments_demo.py, saga_demo.py;
                     V6: ai_gateway_demo.py, fraud_demo.py, fraud_fairness.py,
-                    train_fraud_model.py, kyc_demo.py, support_demo.py, disputes_demo.py
+                    train_fraud_model.py, kyc_demo.py, support_demo.py, disputes_demo.py;
+                    V7: two_regions.py, region_link.py, failover.py, failover_demo.py,
+                    observability_demo.py, trace_view.py, dashboard.py
 tests/              pytest suite
 docs/adr/           architecture decision records, numbered like the course ADR register
                     (repo-only decisions from 0101; map in docs/adr/README.md)
 docs/performance/   measured query plans
+docs/resilience/    V7: recovery targets and measured RTO and RPO
+docs/observability/ V7: how the simulator's observability maps to OpenTelemetry and Prometheus
 ```
 
 Modules touch only their own tables and call each other through functions, so a later
@@ -614,6 +784,8 @@ gateway (ADR 0017); `tests/test_architecture.py` keeps the seams honest.
 | Synthetic data | Data classification, encryption at rest, masking, retention and deletion under GLBA and state privacy laws; PCI DSS scope control for card data |
 | Simulated models behind an in-process AI gateway; policies as Python constants | Real providers under contract and vendor risk review; the gateway as a service with its own access control; model risk management for the fraud model; evaluations, red-teaming and monitoring for generative and agentic AI (NIST AI RMF) |
 | `X-Demo-Customer-ID` header for the support assistant; any API key holder can decide reviews through the CLI | The customer from the signed-in session; staff roles, four-eyes approval and audit for KYC and dispute decisions |
+| A lease witness in a JSON file on one machine; the failover run by a script anyone on the machine can start | A consensus store (etcd, Consul, ZooKeeper) on three or five voters in three locations, with access control; failover started by a named incident commander, logged and drilled |
+| `GET /metrics` on the public port with no key; `GET /ops/status` behind the shared API key | Metrics on an internal port or behind the scraper's credentials; operations views behind staff sign-in and roles |
 | Unit and API tests | Plus threat modelling, code review gates, dependency and container scanning, penetration testing, change management and independent model/vendor risk reviews |
 
 The course's regulatory companion lists the US rules to check (for example GLBA, PCI DSS,
@@ -621,11 +793,10 @@ FFIEC guidance, NYDFS Part 500). None of them is implemented here.
 
 ## Not built yet (by design)
 
-Resilience and observability dashboards (V7) and the production-readiness simulation (V8)
-arrive in later checkpoints. Only the rail gateway is a separate service; open banking
+The production-readiness simulation (V8) arrives in a later checkpoint. Only the rail gateway is a separate service; open banking
 consent flows and a v1 sunset plan are discussed in Part 17, not built. Balance snapshots
 are recorded as the next step for balance reads (ADR 0015) and not built. Partitioning is
-shown in the lab only. Replica lag is not measured or used for routing yet (see ADR 0102).
+shown in the lab only. Replica lag is measured and alerted on (V7) but not used for routing (see ADR 0102).
 Payment rails are mocks that settle instantly: ACH batches, cut-off times, late returns,
 card networks and settlement with the rail operator are not simulated (ADR 0016).
 
@@ -633,8 +804,17 @@ V6: every model is simulated; no real model, embedding service, vector database,
 identity verification service, card network or MCP server is used. The mock card network
 only authorises: card holds are never captured or released by a clearing file. Dispute
 decisions record the outcome; refunds and provisional credits are not posted. Evaluation
-pipelines and AI tracing dashboards come with Parts 29 and 31; cost per successful outcome
+pipelines (Part 29) are not built; AI traces arrived in V7 (Part 31: each AI gateway call is a
+span with model, tokens and cost); cost per successful outcome
 (Part 24) is taught from the `ai_calls` numbers, not built as a feature.
+
+V7: the two regions run on one machine with a simulated link and a file as the witness; no
+failback, no second synchronous standby, no read replicas per region, and the rail gateway
+and Redis stay single-region. Docker Compose stays single-region (the failover runs through
+`scripts/two_regions.py`). No Prometheus, OpenTelemetry collector, tracing backend or pager
+runs: `/metrics` is scraped by nobody, alerts are evaluated when `/ops/status` is read, and
+the dashboard is a static page. Metrics are per instance and reset on restart. Incident
+response and postmortems are taught in Part 31, not simulated.
 
 ## License
 

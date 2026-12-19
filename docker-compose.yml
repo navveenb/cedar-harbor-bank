@@ -1,3 +1,10 @@
+# Checkpoint V7 (Parts 26 and 31): observability. Every service writes its spans to one
+# shared volume (CHB_TRACES_PATH) and the bank serves GET /metrics and GET /ops/status.
+# The two-region failover of Part 26 is NOT set up here: it runs on one machine through
+# scripts/two_regions.py and scripts/failover.py (two PostgreSQL servers, a simulated link
+# and a lease witness). Like V6, this file is untested (no Docker daemon in the course
+# environment).
+#
 # Checkpoint V6 adds AI use cases (fraud, KYC, support, disputes) inside the app and
 # the worker, all with SIMULATED models: no AI service is called, so no new container
 # and no API key. Settings below; see README "What V6 adds".
@@ -36,6 +43,10 @@ x-app: &app
     CHB_KYC_AI_MODE: ${CHB_KYC_AI_MODE:-assist}
     CHB_AI_PROVIDERS_DOWN: ${CHB_AI_PROVIDERS_DOWN:-}
     CHB_AI_FAULTS: ${CHB_AI_FAULTS:-}
+    # V7: spans from every service into one file (python -m scripts.trace_view reads it).
+    CHB_TRACES_PATH: /srv/traces/spans.jsonl
+  volumes:
+    - traces:/srv/traces
   depends_on:
     migrate:
       condition: service_completed_successfully
@@ -115,6 +126,9 @@ services:
       # V6: the worker also runs the disputes agent (SIMULATED models).
       CHB_AI_PROVIDERS_DOWN: ${CHB_AI_PROVIDERS_DOWN:-}
       CHB_AI_FAULTS: ${CHB_AI_FAULTS:-}
+      CHB_TRACES_PATH: /srv/traces/spans.jsonl
+    volumes:
+      - traces:/srv/traces
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -137,6 +151,9 @@ services:
       CHB_RAIL_LATENCY_MS: ${CHB_RAIL_LATENCY_MS:-0}
       CHB_RAIL_FAILURE_RATE: ${CHB_RAIL_FAILURE_RATE:-0}
       CHB_RAIL_DUPLICATE_RATE: ${CHB_RAIL_DUPLICATE_RATE:-0}
+      CHB_TRACES_PATH: /srv/traces/spans.jsonl
+    volumes:
+      - traces:/srv/traces
     depends_on:
       db-primary:
         condition: service_healthy
@@ -160,3 +177,4 @@ services:
 volumes:
   primary-data:
   replica-data:
+  traces:

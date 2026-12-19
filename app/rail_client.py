@@ -21,6 +21,7 @@ from __future__ import annotations
 import httpx
 
 from app.circuit_breaker import CircuitBreaker, CircuitOpen
+from telemetry import tracing
 from app.rails import RailAck, RailEvent, RailOutcomeUnknown, RailRequestInvalid, RailUnavailable
 
 _NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
@@ -60,13 +61,24 @@ class HttpRailClient:
         self._http.close()
 
     def _call(self, method: str, path: str, **kwargs) -> httpx.Response:
+        """One HTTP call, as a client span whose traceparent goes in the headers (V7)."""
+        template = "/v1/rail-payments/{payment_ref}" if method == "GET" else path
+        with tracing.span(f"rail-gateway {method} {template}", tracing.CLIENT,
+                          attributes={"http.request.method": method, "url.template": template,
+                                      "server.address": "rail-gateway"}) as span:
+            response = self._call_inner(method, path, **kwargs)
+            span.set_attribute("http.response.status_code", response.status_code)
+            return response
+
+    def _call_inner(self, method: str, path: str, **kwargs) -> httpx.Response:
         """One HTTP call through the breaker, with errors sorted by what they mean."""
         try:
             self.breaker.before_call()
         except CircuitOpen as exc:
             raise RailUnavailable(str(exc)) from None
         try:
-            response = self._http.request(method, path, headers=self._headers, **kwargs)
+            response = self._http.request(method, path, headers=tracing.inject(dict(self._headers)),
+                                          **kwargs)
         except _NOT_SENT as exc:
             self.breaker.record_failure()
             raise RailUnavailable(f"gateway unreachable: {type(exc).__name__}") from exc

@@ -429,3 +429,72 @@ BEGIN
                        ' FOR EACH ROW EXECUTE FUNCTION reject_audit_change()', t, t);
     END LOOP;
 END $$;
+
+-- =====================================================================
+-- V7 (Part 31): the trace travels with the event, so the worker's span joins
+-- the API request's trace (W3C traceparent, as a message header would carry it).
+-- =====================================================================
+ALTER TABLE outbox_events ADD COLUMN IF NOT EXISTS traceparent TEXT;
+
+-- =====================================================================
+-- V7 (Part 26): one writer region at a time. Fencing (app/fencing.py).
+-- =====================================================================
+
+-- At most one row. No row: a single-region database, writes as before (V1 to
+-- V6). With a row: every write must carry this database's epoch and a lease
+-- that has not run out, and nothing is written once the database is fenced.
+CREATE TABLE IF NOT EXISTS write_fence (
+    id                INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    region            TEXT NOT NULL,
+    epoch             BIGINT NOT NULL CHECK (epoch > 0),
+    accepting_writes  BOOLEAN NOT NULL,
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- The token arrives as two session settings, set by the app's connection pool
+-- (app/fencing.py, FencedPool): chb.fence_epoch and chb.lease_until (Unix
+-- seconds). The check runs once per statement, in the database, under every
+-- write path: a forgotten check in application code cannot skip it.
+CREATE OR REPLACE FUNCTION check_write_fence() RETURNS trigger AS $$
+DECLARE
+    fence        write_fence%ROWTYPE;
+    token_epoch  BIGINT;
+    token_until  DOUBLE PRECISION;
+BEGIN
+    SELECT * INTO fence FROM write_fence WHERE id = 1;
+    IF NOT FOUND THEN
+        RETURN NULL;  -- fencing not switched on: one region
+    END IF;
+    IF NOT fence.accepting_writes THEN
+        RAISE EXCEPTION 'fenced: database % was fenced at epoch %; writes go to the new primary',
+            fence.region, fence.epoch USING ERRCODE = 'read_only_sql_transaction';
+    END IF;
+    token_epoch := NULLIF(current_setting('chb.fence_epoch', true), '')::BIGINT;
+    token_until := NULLIF(current_setting('chb.lease_until', true), '')::DOUBLE PRECISION;
+    IF token_epoch IS NULL OR token_until IS NULL THEN
+        RAISE EXCEPTION 'fenced: this write carries no fencing token'
+            USING ERRCODE = 'read_only_sql_transaction';
+    END IF;
+    IF token_epoch <> fence.epoch THEN
+        RAISE EXCEPTION 'fenced: token epoch % does not match database % at epoch %',
+            token_epoch, fence.region, fence.epoch USING ERRCODE = 'read_only_sql_transaction';
+    END IF;
+    IF token_until <= extract(epoch FROM clock_timestamp()) THEN
+        RAISE EXCEPTION 'fenced: the lease for epoch % ran out % s ago', token_epoch,
+            round((extract(epoch FROM clock_timestamp()) - token_until)::numeric, 2)
+            USING ERRCODE = 'read_only_sql_transaction';
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+DO $$
+DECLARE t TEXT;
+BEGIN
+    FOR t IN SELECT tablename FROM pg_tables
+              WHERE schemaname = current_schema() AND tablename <> 'write_fence' LOOP
+        EXECUTE format('DROP TRIGGER IF EXISTS %I_write_fence ON %I', t, t);
+        EXECUTE format('CREATE TRIGGER %I_write_fence BEFORE INSERT OR UPDATE OR DELETE ON %I'
+                       ' FOR EACH STATEMENT EXECUTE FUNCTION check_write_fence()', t, t);
+    END LOOP;
+END $$;

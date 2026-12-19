@@ -46,7 +46,8 @@ Every read in `app/reads.py` declares what it needs, and `app/db.py` routes it:
 - Balance reads still load the primary. V3 (Part 15) fixes slow queries and records why
   balances are never cached; a balance snapshot is the next step (ADR 0015).
 - If the replica host hangs instead of refusing connections, each history read waits for
-  the connect timeout before falling back. A circuit breaker arrives with V7 (Part 26).
+  the connect timeout before falling back. V7 (Part 26) adds a circuit breaker: after 3
+  failed attempts in a row the replica is skipped for 10 s (`app/db.py`).
 
 ## 6. What would make us reconsider?
 - Replica lag regularly above a few seconds: add lag-aware routing, or route a customer's

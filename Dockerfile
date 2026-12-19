@@ -10,9 +10,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 COPY services ./services
 COPY scripts ./scripts
+COPY telemetry ./telemetry
 
-# Do not run as root inside the container.
-RUN useradd --create-home --uid 10001 bank
+# Do not run as root inside the container. /srv/traces belongs to that user, so
+# the shared "traces" volume (V7) starts out writable for it.
+RUN useradd --create-home --uid 10001 bank && mkdir -p /srv/traces && chown bank /srv/traces
 USER bank
 
 EXPOSE 8000

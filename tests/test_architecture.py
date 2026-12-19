@@ -92,3 +92,23 @@ def test_every_model_call_goes_through_the_gateway():
     outside = [str(path.relative_to(ROOT)) for path in python_files(ROOT / "app", ROOT / "services")
                if AI not in path.parents and "app.ai.models" in imported_modules(path)]
     assert outside == []
+
+
+# ---------------------------------------------------------------- V7: resilience and observability
+
+
+def test_telemetry_is_a_shared_library_that_imports_neither_service():
+    """The bank and the rail gateway both use telemetry/; it depends on neither."""
+    offenders = {str(path.relative_to(ROOT)): sorted(m for m in imported_modules(path)
+                                                    if m.split(".")[0] in ("app", "services"))
+                 for path in python_files(ROOT / "telemetry")}
+    assert {path: mods for path, mods in offenders.items() if mods} == {}
+
+
+def test_only_the_fencing_module_changes_the_write_fence():
+    """The epoch and the fence change in one place, app/fencing.py (used by the failover script)."""
+    writes = re.compile(r"(INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+write_fence\b", re.I)
+    offenders = [str(path.relative_to(ROOT))
+                 for path in python_files(ROOT / "app", ROOT / "services", ROOT / "scripts")
+                 if writes.search(path.read_text()) and path.name != "fencing.py"]
+    assert offenders == []

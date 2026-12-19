@@ -30,6 +30,8 @@ import psycopg
 from psycopg.pq import TransactionStatus
 from psycopg.types.json import Jsonb
 
+from telemetry import tracing
+
 PENDING, DONE, DEAD = "pending", "done", "dead"
 
 
@@ -44,6 +46,7 @@ class Event:
     topic: str
     payload: dict
     attempts: int      # including this delivery
+    traceparent: str | None = None  # V7: the trace of the request that caused it
 
 
 def add(conn: psycopg.Connection, topic: str, payload: dict,
@@ -55,11 +58,14 @@ def add(conn: psycopg.Connection, topic: str, payload: dict,
     """
     if conn.info.transaction_status != TransactionStatus.INTRANS:
         raise RuntimeError("outbox.add must run inside the transaction that changes the data")
-    row = conn.execute(
-        "INSERT INTO outbox_events (topic, payload, dedupe_key) VALUES (%s, %s, %s)"
-        " ON CONFLICT (dedupe_key) DO NOTHING RETURNING event_id",
-        (topic, Jsonb(payload), dedupe_key),
-    ).fetchone()
+    with tracing.span(f"outbox.add {topic}", tracing.PRODUCER,
+                      attributes={"messaging.destination.name": topic}) as span:
+        row = conn.execute(
+            "INSERT INTO outbox_events (topic, payload, dedupe_key, traceparent)"
+            " VALUES (%s, %s, %s, %s) ON CONFLICT (dedupe_key) DO NOTHING RETURNING event_id",
+            (topic, Jsonb(payload), dedupe_key, span.context.traceparent()),
+        ).fetchone()
+        span.set_attribute("chb.outbox.duplicate", row is None)
     return None if row is None else row["event_id"]
 
 
@@ -84,7 +90,7 @@ def claim(conn: psycopg.Connection, worker_id: str, limit: int, lease_s: float) 
                        ORDER BY id
                        LIMIT %(limit)s
                          FOR UPDATE SKIP LOCKED)
-        RETURNING id, event_id, topic, payload, attempts
+        RETURNING id, event_id, topic, payload, attempts, traceparent
         """,
         {"worker": worker_id, "lease": lease_s, "limit": limit},
     ).fetchall()

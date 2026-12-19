@@ -33,12 +33,17 @@ exist only for the decisions this code has made so far.
 | [0021](0021-kyc-workflow-rules-and-people-decide.md) | ADR-021 | KYC: AI workflow with structured outputs, rules and people decide | V6 | 21 |
 | [0022](0022-support-assistant-rag-with-retrieval-permissions.md) | ADR-022 | Support assistant: RAG with retrieval permissions | V6 | 22 |
 | [0023](0023-disputes-fenced-agent-compliance-workflow.md) | ADR-023 | Disputes: a fenced agent; compliance summaries stay a workflow | V6 | 23 |
+| [0026](0026-deployment-single-region-or-multi-region.md) | ADR-026 | Deployment: single region or multi-region (one writer region, synchronous standby in a second region, lease + epoch fencing, scripted failover) | V7 | 26 |
 | [0101](0101-pessimistic-row-locking.md) | none (repo only) | Pessimistic row locking for balance checks | V1 | 7, 11 |
-| [0102](0102-read-routing-and-replication-lag.md) | none (repo only) | Read routing: replicas for history, the primary for money decisions | V2 | 14 |
+| [0102](0102-read-routing-and-replication-lag.md) | none (repo only) | Read routing: replicas for history, the primary for money decisions (V7: a circuit breaker for the replica) | V2 | 14 |
 
 Course decisions this repo follows without a file of its own: money stored as whole cents
 with currency (course ADR-005) and "only the ledger module writes ledger entries" (course
 ADR-006, checked by `tests/test_architecture.py`).
+
+Part 31 (V7, observability) has no course ADR; its design is described in
+`docs/observability/README.md`. Part 26's recovery targets and measured numbers are in
+`docs/resilience/recovery-targets.md`.
 
 **Old numbers.** Tags `v1` to `v5` were cut before this renumbering. There the same files
 are numbered 0001 to 0006:

@@ -27,6 +27,8 @@ import psycopg
 from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row
 
+from app.circuit_breaker import CircuitBreaker, CircuitOpen
+
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 PRIMARY, REPLICA = "primary", "replica"
 
@@ -116,9 +118,20 @@ class Database:
     ``primary`` is used directly for writes. Reads go through ``read()``.
     """
 
-    def __init__(self, primary_url: str, pool_size: int, replica_url: str | None = None) -> None:
-        self.primary = ConnectionPool(primary_url, pool_size)
+    def __init__(self, primary_url: str | None, pool_size: int, replica_url: str | None = None,
+                 router=None) -> None:
+        if router is not None:
+            # V7 (Part 26): more than one region. The primary is wherever the
+            # witness says the writer is, and every write carries a fencing token.
+            from app.fencing import FencedPool  # local import: fencing builds on this module
+            self.primary: ConnectionPool = FencedPool(router, pool_size)
+        else:
+            self.primary = ConnectionPool(primary_url, pool_size)
         self.replica = ConnectionPool(replica_url, pool_size) if replica_url else None
+        # V7: a replica that hangs would make every history read wait for the
+        # connect timeout before falling back. After 3 failures in a row, stop
+        # trying for 10 s and read from the primary at once (ADR 0102).
+        self.replica_breaker = CircuitBreaker("replica", failure_threshold=3, reset_after_s=10.0)
 
     def close(self) -> None:
         self.primary.close()
@@ -140,8 +153,14 @@ class Database:
     def _open_for_read(self, consistency: Consistency, stack: ExitStack) -> ReadConnection:
         if choose_source(consistency, self.replica is not None) == REPLICA:
             try:
-                return ReadConnection(stack.enter_context(self.replica.connection()), REPLICA)
+                self.replica_breaker.before_call()
+                conn = stack.enter_context(self.replica.connection())
+                self.replica_breaker.record_success()
+                return ReadConnection(conn, REPLICA)
+            except CircuitOpen:
+                pass  # the replica failed recently: do not wait for it again yet
             except (psycopg.OperationalError, PoolTimeout) as exc:
+                self.replica_breaker.record_failure()
                 # Falling back is safe: the primary is never staler than the replica.
                 logger.warning("replica unavailable; reading from primary",
                                extra={"fields": {"error": type(exc).__name__}})
@@ -153,7 +172,7 @@ def _ping(pool: ConnectionPool) -> str:
         with pool.connection() as conn:
             conn.execute("SELECT 1")
         return "ok"
-    except (psycopg.Error, PoolTimeout):
+    except Exception:  # noqa: BLE001 - refused, timed out, or (V7) no writer region right now
         return "unreachable"
 
 

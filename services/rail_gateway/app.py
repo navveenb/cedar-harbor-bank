@@ -17,7 +17,11 @@ webhook, signed with HMAC-SHA256, like a payment partner would. Webhooks are
 delivered at least once (a duplicating network sends them twice) and can be
 lost; the bank reconciles through GET /v1/rail-payments/{ref}.
 
-This module imports nothing from the bank's ``app`` package.
+This module imports nothing from the bank's ``app`` package. V7: it uses the
+shared ``telemetry`` library (a platform library, not the bank's code): each
+request is a server span joined to the caller's trace through the W3C
+``traceparent`` header, and each webhook carries the trace back to the bank.
+Spans go to CHB_TRACES_PATH (JSON lines) when it is set.
 """
 
 from __future__ import annotations
@@ -37,10 +41,12 @@ from typing import Annotated, Callable, Literal
 
 import httpx
 import psycopg
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from psycopg.rows import dict_row
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from telemetry import tracing
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 SIGNATURE_HEADER = "X-Rail-Signature"
@@ -66,6 +72,7 @@ class GatewaySettings:
     webhook_secret: str
     bank_webhook_url: str | None = None
     chaos: Chaos = field(default_factory=Chaos)
+    traces_path: str | None = None   # V7: where spans go (JSON lines); None keeps none
 
     @classmethod
     def from_env(cls) -> "GatewaySettings":
@@ -74,6 +81,7 @@ class GatewaySettings:
             service_key=os.environ["CHB_RAIL_GATEWAY_KEY"],
             webhook_secret=os.environ["CHB_RAIL_WEBHOOK_SECRET"],
             bank_webhook_url=os.environ.get("CHB_BANK_WEBHOOK_URL") or None,
+            traces_path=os.environ.get("CHB_TRACES_PATH") or None,
             chaos=Chaos(
                 latency_ms=int(os.environ.get("CHB_RAIL_LATENCY_MS", "0")),
                 failure_rate=float(os.environ.get("CHB_RAIL_FAILURE_RATE", "0")),
@@ -124,6 +132,23 @@ def create_gateway_app(settings: GatewaySettings | None = None,
 
     app = FastAPI(title="Rail gateway (MOCK payment network)", version="v1", lifespan=lifespan)
     app.state.chaos = settings.chaos
+    app.state.tracer = tracing.Tracer("rail-gateway", tracing.exporter_from_env(settings.traces_path))
+
+    @app.middleware("http")
+    async def trace_requests(request: Request, call_next):
+        with app.state.tracer.span(f"{request.method} {request.url.path}", tracing.SERVER,
+                         parent=request.headers.get(tracing.TRACEPARENT),
+                         attributes={"http.request.method": request.method}) as span:
+            response = await call_next(request)
+            params = {str(v): k for k, v in (request.scope.get("path_params") or {}).items()}
+            route = "/".join(f"{{{params[s]}}}" if s in params else s
+                             for s in request.url.path.split("/"))
+            span.name = f"{request.method} {route}"
+            span.set_attribute("http.route", route)
+            span.set_attribute("http.response.status_code", response.status_code)
+            if response.status_code >= 500:
+                span.status = "error"
+            return response
 
     def require_service_key(x_service_key: str | None = Header(default=None)) -> None:
         if x_service_key is None or not hmac.compare_digest(
@@ -152,7 +177,8 @@ def create_gateway_app(settings: GatewaySettings | None = None,
             # network sends it twice; the bank must cope.
             copies = 2 if roll(chaos.duplicate_rate) else 1
             for _ in range(copies):
-                background.add_task(_send_webhook, deliver, settings.webhook_secret, event)
+                background.add_task(_send_webhook, deliver, settings.webhook_secret, event,
+                                    tracer=app.state.tracer, parent=tracing.current_traceparent())
         return JSONResponse({"payment_ref": record["payment_ref"],
                              "rail_reference": record["rail_reference"], "status": "accepted"},
                             status_code=202)
@@ -204,18 +230,29 @@ def _outcome_event(record: dict) -> dict:
             "outcome": record["outcome"], "reason": record["reason"]}
 
 
-def _send_webhook(deliver: Deliver, secret: str, event: dict, attempts: int = 3) -> None:
+def _send_webhook(deliver: Deliver, secret: str, event: dict, attempts: int = 3,
+                  tracer: tracing.Tracer | None = None, parent: str | None = None) -> None:
     """Push one outcome to the bank, retrying briefly. If it still fails, give up:
-    the bank's reconciliation will ask for it (GET /v1/rail-payments/{ref})."""
+    the bank's reconciliation will ask for it (GET /v1/rail-payments/{ref}).
+
+    V7: a client span in the trace of the request that accepted the payment;
+    its traceparent travels in the webhook's headers."""
     body = json.dumps(event, separators=(",", ":")).encode()
-    headers = {"Content-Type": "application/json", SIGNATURE_HEADER: sign(secret, body)}
-    for attempt in range(1, attempts + 1):
-        try:
-            deliver(body, headers)
-            return
-        except Exception as exc:  # noqa: BLE001 - any failure: retry, then give up
-            logger.warning("webhook delivery failed (attempt %s): %s", attempt, exc)
-            time.sleep(0.2 * attempt)
+    tracer = tracer or tracing.default_tracer()
+    with tracer.span("webhook POST /v1/webhooks/payment-rail", tracing.CLIENT, parent=parent,
+                     attributes={"chb.rail.event_id": event["event_id"]}) as span:
+        headers = tracing.inject({"Content-Type": "application/json",
+                                  SIGNATURE_HEADER: sign(secret, body)})
+        for attempt in range(1, attempts + 1):
+            try:
+                deliver(body, headers)
+                span.set_attribute("chb.webhook.attempts", attempt)
+                return
+            except Exception as exc:  # noqa: BLE001 - any failure: retry, then give up
+                logger.warning("webhook delivery failed (attempt %s): %s", attempt, exc)
+                span.add_event("delivery failed", attempt=attempt, error=type(exc).__name__)
+                time.sleep(0.2 * attempt)
+        span.status = "error"
 
 
 def _http_deliver(bank_webhook_url: str | None) -> Deliver:

@@ -31,6 +31,7 @@ from psycopg.pq import TransactionStatus
 
 from app import accounts
 from app.errors import CurrencyMismatch, InsufficientFunds, LedgerRuleViolation
+from telemetry import tracing
 
 POSTED = "posted"
 PENDING = "pending"
@@ -77,11 +78,14 @@ def post_transaction(
     """
     _require_open_transaction(conn)
     _require_balanced(legs)
-    locked = accounts.lock_accounts(conn, {leg.account_id for leg in legs})
-    _require_single_currency(locked.values())
-    txn = _insert_transaction(conn, kind, description, related_id)
-    _insert_entries(conn, txn.id, legs)
-    _require_available_funds(conn, locked, legs)
+    # V7: one span per ledger transaction. Ids and counts only, never amounts or names.
+    with tracing.span(f"ledger.{kind}", attributes={"chb.ledger.entries": len(legs)}) as span:
+        locked = accounts.lock_accounts(conn, {leg.account_id for leg in legs})
+        _require_single_currency(locked.values())
+        txn = _insert_transaction(conn, kind, description, related_id)
+        _insert_entries(conn, txn.id, legs)
+        _require_available_funds(conn, locked, legs)
+        span.set_attribute("chb.ledger.transaction_id", txn.id)
     return txn
 
 
