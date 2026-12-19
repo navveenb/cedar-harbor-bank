@@ -1,5 +1,9 @@
-# Checkpoint V2: two stateless app instances behind nginx, a PostgreSQL
-# primary for writes and money decisions, and a streaming read replica.
+# Checkpoint V3: two stateless app instances behind nginx, a PostgreSQL
+# primary for writes and money decisions, a streaming read replica, and a
+# shared Redis cache for transaction history pages only (ADR 0015).
+#
+# Not tested in the course environment (no Docker daemon there); the same
+# setup runs without Docker through scripts/dev_postgres.sh and dev_redis.sh.
 #
 # Usage: cp .env.example .env  (edit it), then: docker compose up --build
 # The API is then on http://127.0.0.1:8080 (through the load balancer).
@@ -18,6 +22,7 @@ x-app: &app
   environment:
     CHB_DATABASE_URL: *primary-url
     CHB_REPLICA_DATABASE_URL: *replica-url
+    CHB_REDIS_URL: redis://redis:6379/0
     CHB_API_KEY: ${CHB_API_KEY:?set CHB_API_KEY in .env}
   depends_on:
     migrate:
@@ -55,6 +60,15 @@ services:
       db-primary:
         condition: service_healthy
     healthcheck: *pg-healthcheck
+
+  # A cache, not a database: no snapshots, no append-only file, evicts the least
+  # recently used keys when full. The app works without it (it fails open), so
+  # the app does not wait for it to be healthy. No password and no TLS: a real
+  # bank would require both and keep it on a private network.
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no",
+              "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
 
   # One-off job: apply the schema and load synthetic customers on the primary, then exit.
   # Migrations run once here, not in every app instance, so replicas never race.

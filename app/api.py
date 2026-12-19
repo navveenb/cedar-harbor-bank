@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import re
+from datetime import date
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, Path, Query, Request, Response
 from fastapi.responses import JSONResponse
 
 from app import reads, transfers
+from app.cache import Cache
 from app.db import PRIMARY, Database
-from app.errors import MissingIdempotencyKey
+from app.errors import InvalidPeriod, MissingIdempotencyKey
 from app.observability import log_event
 from app.schemas import (
     ACCOUNT_ID_PATTERN, BalanceResponse, HistoryResponse, TransferRequest, TransferResponse,
@@ -19,6 +21,7 @@ from app.security import require_api_key
 
 _VALID_IDEMPOTENCY_KEY = re.compile(r"^[\x21-\x7e]{1,255}$")  # printable ASCII, no spaces
 READ_SOURCE_HEADER = "X-Read-Source"
+CACHE_HEADER = "X-Cache"  # hit, miss or off: watch caching work (V3)
 
 AccountIdPath = Annotated[str, Path(pattern=ACCOUNT_ID_PATTERN)]
 ClientId = Annotated[str, Depends(require_api_key)]
@@ -31,19 +34,26 @@ def _db(request: Request) -> Database:
     return request.app.state.db
 
 
+def _cache(request: Request) -> Cache:
+    return request.app.state.cache
+
+
 @health_router.get("/health")
 def health(request: Request) -> JSONResponse:
     """Liveness and database reachability. No authentication, no customer data.
 
     503 only when the primary is down: without a replica the app still works
     (history reads fall back to the primary), so it stays in the load balancer.
+    The same holds for the cache: without it, reads simply go to the database.
     """
     databases = _db(request).ping()
+    cache = _cache(request).ping()
     primary_ok = databases[PRIMARY] == "ok"
-    all_ok = all(state in ("ok", "not_configured") for state in databases.values())
+    all_ok = all(state in ("ok", "not_configured") for state in [*databases.values(), cache])
     body = {"status": "ok" if all_ok else "degraded",
             "instance": request.app.state.settings.instance_name,
-            "databases": databases}
+            "databases": databases,
+            "cache": cache}
     return JSONResponse(body, status_code=200 if primary_ok else 503)
 
 
@@ -56,7 +66,7 @@ def post_transfer(
 ) -> JSONResponse:
     """Move money between two accounts, exactly once per Idempotency-Key."""
     key = _require_idempotency_key(idempotency_key)
-    result = transfers.create_transfer(_db(request), client_id, key, body)
+    result = transfers.create_transfer(_db(request), client_id, key, body, cache=_cache(request))
     log_event("transfer", status=result.status_code, replayed=result.replayed,
               transfer_id=result.body.get("transfer_id"))
     headers = {"Idempotent-Replayed": "true"} if result.replayed else {}
@@ -77,10 +87,19 @@ def get_transactions(
     response: Response,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     before: Annotated[int | None, Query(ge=1, description="Entry id to page before")] = None,
+    from_date: Annotated[date | None, Query(description="First day (UTC) of a statement period")] = None,
+    to_date: Annotated[date | None, Query(description="Last day (UTC) of a statement period")] = None,
 ) -> HistoryResponse:
-    result = reads.account_history(_db(request), account_id, limit, before)
+    if from_date and to_date and from_date > to_date:
+        raise InvalidPeriod("from_date must be on or before to_date")
+    cache = _cache(request)
+    result = reads.account_history(_db(request), account_id, limit, before,
+                                   from_date, to_date, cache=cache)
     response.headers[READ_SOURCE_HEADER] = result.source
+    response.headers[CACHE_HEADER] = ("off" if cache.name == "none"
+                                      else "hit" if result.source == reads.CACHE else "miss")
     return result.body
+
 
 
 def _require_idempotency_key(value: str | None) -> str:

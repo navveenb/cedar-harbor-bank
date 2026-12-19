@@ -8,6 +8,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from app.api import api_router, health_router
+from app.cache import build_cache
 from app.config import Settings
 from app.db import Database
 from app.errors import BankError
@@ -19,7 +20,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     The app is stateless: idempotency keys, balances and history all live in
     PostgreSQL, so any instance behind the load balancer can serve any request,
-    including a retry of a request another instance handled (ADR 0006).
+    including a retry of a request another instance handled (ADR 0006). The
+    optional cache (V3) is shared Redis, so it does not break that rule.
     """
     settings = settings or Settings.from_env()
     configure_logging(settings.log_level, settings.instance_name)
@@ -29,15 +31,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.db = Database(
             settings.database_url, settings.db_pool_size, settings.replica_database_url
         )
-        log_event("startup")
+        # Shared cache (Redis) when CHB_REDIS_URL is set, otherwise no cache.
+        # Never an in-process cache here: instances must stay stateless (ADR 0006).
+        app.state.cache = build_cache(settings.redis_url)
+        log_event("startup", cache=app.state.cache.name)
         yield
         app.state.db.close()
+        app.state.cache.close()
         log_event("shutdown")
 
     app = FastAPI(
         title="Cedar Harbor Bank (educational simulator)",
         description="Synthetic data and mock integrations only. Not a real bank.",
-        version="v2",
+        version="v3",
         lifespan=lifespan,
     )
     app.state.settings = settings

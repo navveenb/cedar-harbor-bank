@@ -14,14 +14,14 @@ of the course, so you can see exactly what changed and why.
 |---|---|---|---|
 | `v1` | One application and one database: ledger, transfers, idempotency | 10, 11 | Done |
 | `v2` | Horizontal scaling: stateless instances, load balancer, read replica | 14 | Done |
-| `v3` | Caching and database optimisation | 15 | Planned |
+| `v3` | Caching and database optimisation | 15 | Done |
 | `v4` | Asynchronous payments | 16 | Planned |
 | `v5` | Service extraction | 17 | Planned |
 | `v6` | AI integration | 19 to 23 | Planned |
 | `v7` | Resilience and observability | 26, 31 | Planned |
 | `v8` | Production-readiness simulation | 32 | Planned |
 
-Switch with `git checkout v1` or `git checkout v2` (and back with `git checkout main`).
+Switch with `git checkout v1`, `git checkout v2` and so on (and back with `git checkout main`).
 Each tag has its own README, tests and Docker Compose file for that stage.
 
 ## What is in V1
@@ -62,6 +62,64 @@ Each tag has its own README, tests and Docker Compose file for that stage.
 - `/health` reports the instance and the state of the primary and the replica.
 - New tests: routing rules, a real replica with replication lag created on purpose, and
   two real app processes where one dies after a $500 transfer.
+
+## What V3 adds (Part 15: make it fast)
+
+Fix slow queries first, then cache only what is safe to cache (ADR 0015).
+
+- **Query fixes, measured.** `scripts/perf_lab.py` builds a synthetic copy of the ledger in
+  its own schema and EXPLAINs the app's own SQL before and after. History is now ordered by
+  time, newest first, and served by one index shaped like the query,
+  `ledger_entries_account_created (account_id, created_at DESC, id DESC)`. The lab shows the
+  February statement of a busy account going from 92,328 rows read and thrown away to the
+  50 rows returned, and the tempting half-fix (an index the planner ignores). V2's
+  `(account_id, id DESC)` index is dropped because nothing needs it any more.
+  Results: [docs/performance/part-15-query-plans.md](docs/performance/part-15-query-plans.md).
+- **Statement periods**: `GET /accounts/{id}/transactions?from_date=2026-02-01&to_date=2026-02-28`
+  (inclusive UTC dates).
+- **Caching rules as code** (`app/cache.py`, `POLICY`): available and posted balances, the
+  funds check, idempotency answers and account data used when money moves can **never** be
+  cached; any attempt raises `NeverCache`. History pages may be cached for 30 seconds.
+- **A shared Redis cache** for history pages, through a small hand-written client
+  (`app/redis_client.py`, no new packages). Set `CHB_REDIS_URL` to turn it on; without it
+  the app behaves exactly like V2. A transfer invalidates both accounts' history after it
+  commits (versioned keys). Responses show `X-Cache: hit | miss | off`, and
+  `X-Read-Source: cache` on a hit.
+- **Fails open**: if Redis is slow or down, reads go to the database and `/health` reports
+  `"cache": "unreachable"` with status `degraded` (still 200).
+- **The wrong architecture, runnable**: `scripts/wrong_balance_demo.py` caches a balance the
+  "fast" way and shows the second $500 payment it would approve.
+- **Partitioning by month** is shown in the lab (pruning to 1 of 13 partitions for a
+  statement; 13 of 13 for a balance) and deliberately **not** applied to the live table.
+
+What it costs: a new service to run and secure, history that can be up to 30 seconds (plus
+replica lag) stale, an index that every insert must update, and a rule every new write path
+must follow (invalidate history after commit).
+
+### Try it (V3)
+
+```bash
+bash scripts/dev_postgres.sh start
+export CHB_DATABASE_URL="$(bash scripts/dev_postgres.sh url)" CHB_API_KEY="pick-a-long-random-string"
+python3 -m app.cli migrate && python3 -m app.cli seed --customers 1000
+
+python3 -m scripts.perf_lab                      # before/after query plans (about 10 s)
+python3 -m scripts.wrong_balance_demo            # why balances are never cached
+
+bash scripts/dev_redis.sh start
+export CHB_REDIS_URL="$(bash scripts/dev_redis.sh url)"
+uvicorn app.main:create_app --factory --port 8000 --no-access-log &
+
+for i in 1 2; do curl -s -D - -o /dev/null -H "X-API-Key: $CHB_API_KEY" \
+  localhost:8000/accounts/acc_000001/transactions | grep -i -E "x-cache|x-read-source"; done
+# first: X-Cache: miss, X-Read-Source: primary   second: X-Cache: hit, X-Read-Source: cache
+
+bash scripts/dev_redis.sh stop                   # Redis gone: still 200, X-Cache: miss
+curl -s localhost:8000/health                    # "cache": "unreachable", "status": "degraded"
+```
+
+Run the lab with the dev replica running (or not started at all): a stopped replica can
+fall too far behind the lab's writes; `bash scripts/dev_postgres.sh destroy` resets both.
 
 ## Run it locally (no Docker)
 
@@ -136,6 +194,7 @@ This starts:
           /            \
       app1              app2          stateless; any instance serves any request
         |  \          /  |
+        |   +-- history pages (30 s) ---> redis (shared cache, V3)
         |   writes, balances  ---> db-primary
         |                              | streaming replication
         +-- history reads --------> db-replica
@@ -147,6 +206,10 @@ Try `docker compose stop app1` and keep sending requests.
 
 For the V1 setup (one app, one database, port 8000), `git checkout v1` first.
 
+The Compose file is updated with each checkpoint, but the course's build environment has no
+Docker daemon, so it has not been run there. Treat it as untested; the scripts in "Run it
+locally" run the same pieces without Docker, and those are what the tests cover.
+
 ## Tests
 
 ```bash
@@ -155,7 +218,8 @@ bash scripts/run_tests.sh   # starts a throwaway PostgreSQL primary + replica in
 
 Or point pytest at any empty PostgreSQL database you can drop schemas in:
 `CHB_TEST_DATABASE_URL=postgresql://... python3 -m pytest`. Tests that need a real replica
-read `CHB_TEST_REPLICA_URL` and are skipped without it.
+read `CHB_TEST_REPLICA_URL` and are skipped without it. Tests that need Redis start their own
+`redis-server` on a free port and stop it at the end (skipped if the binary is missing).
 
 | File | What it proves |
 |---|---|
@@ -168,6 +232,10 @@ read `CHB_TEST_REPLICA_URL` and are skipped without it.
 | `tests/test_read_routing.py` | Balances read from the primary, history from the replica; money decisions never touch the replica; fallback when the replica is down |
 | `tests/test_replica.py` | Against a real streaming replica: history served from it; with replay paused (lag), the balance is still correct and only the history is stale |
 | `tests/test_stateless.py` | Two real app processes: one dies after a $500 transfer, the retry on the other is a replay, debited once |
+| `tests/test_cache_rules.py` | V3: balances, funds checks and idempotency answers can never be cached; a balance read makes no cache call; a cache full of fake balances changes no money decision; the wrong-balance demo |
+| `tests/test_history_cache.py` | V3: hit and miss, invalidation after a transfer, two instances sharing Redis vs stale in-process caches, TTL, Redis down (fail open), statement periods |
+| `tests/test_redis_client.py` | V3: the hand-written RESP client against a real `redis-server` (started by the tests in `/tmp`) |
+| `tests/test_perf_lab.py` | V3: the new index removes discarded rows; partition pruning for statements but not balances; the lab never touches the real ledger |
 
 Exercises:
 
@@ -176,6 +244,11 @@ Exercises:
 - In `app/reads.py`, change the balance read to `Consistency.EVENTUAL` and run
   `bash scripts/run_tests.sh tests/test_replica.py tests/test_read_routing.py`.
   Watch a customer get an outdated balance.
+- (V3) In `app/cache.py`, mark `available_balance` as cacheable and cache it in
+  `reads.account_balance`. Run `bash scripts/run_tests.sh tests/test_cache_rules.py` and
+  read which customer harm each failing test describes.
+- (V3) In `app/ledger.py`, change the history `ORDER BY` back to `e.id DESC` and run
+  `python3 -m scripts.perf_lab`. Which plan changes, and why?
 
 ## Load test
 
@@ -189,6 +262,8 @@ CHB_API_KEY=... python3 -m scripts.load --base-url http://127.0.0.1:8000 \
 It mixes transfers (30% by default, each with a fresh idempotency key) with balance and
 history reads, and prints requests per second and p50 / p95 / p99 latency per operation.
 With Docker Compose, use `--base-url http://127.0.0.1:8080` to go through the load balancer.
+With `CHB_REDIS_URL` set (V3), history reads of a small set of accounts (`--accounts 50`)
+start hitting the cache; balance reads never do.
 Numbers depend entirely on your machine; compare runs, not absolute values.
 
 ## Project layout
@@ -204,6 +279,8 @@ app/
   idempotency.py    claim a key, remember the answer
   transfers.py      the transfer use case (one database transaction)
   reads.py          balance and history use cases, each with its consistency
+  cache.py          caching rules (what may never be cached) and cache back ends
+  redis_client.py   a tiny Redis client: just enough RESP for the cache
   api.py            HTTP routes
   schemas.py        request/response models and validation
   security.py       demo API key check
@@ -212,9 +289,11 @@ app/
   cli.py            migrate and seed commands
 deploy/nginx/       load balancer configuration
 deploy/postgres/    replication setup for the primary and the replica
-scripts/            dev_postgres.sh, run_tests.sh, load.py
+scripts/            dev_postgres.sh, dev_redis.sh, run_tests.sh, load.py,
+                    perf_lab.py, wrong_balance_demo.py
 tests/              pytest suite
 docs/adr/           architecture decision records
+docs/performance/   measured query plans
 ```
 
 Modules touch only their own tables and call each other through functions, so a later
@@ -237,11 +316,12 @@ FFIEC guidance, NYDFS Part 500). None of them is implemented here.
 
 ## Not built yet (by design)
 
-Caching and balance snapshots (V3), queues and payment rails such as ACH, cards, FedNow and
-RTP (V4), separate services (V5), AI features (V6), resilience and observability dashboards
-(V7) and the production-readiness simulation (V8) arrive in later checkpoints. Holds exist in
-the ledger module and the seed data, but there is no HTTP endpoint for card authorisations
-yet. Replica lag is not measured or used for routing yet (see ADR 0005).
+Queues and payment rails such as ACH, cards, FedNow and RTP (V4), separate services (V5),
+AI features (V6), resilience and observability dashboards (V7) and the production-readiness
+simulation (V8) arrive in later checkpoints. Balance snapshots are recorded as the next step
+for balance reads (ADR 0015) and not built. Partitioning is shown in the lab only. Holds
+exist in the ledger module and the seed data, but there is no HTTP endpoint for card
+authorisations yet. Replica lag is not measured or used for routing yet (see ADR 0005).
 
 ## License
 

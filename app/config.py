@@ -19,6 +19,8 @@ class Settings:
     api_key: str
     # Optional streaming replica. Only reads that tolerate staleness go there (ADR 0005).
     replica_database_url: str | None = None
+    # Optional shared cache (V3). Only data that may be a little stale goes there (ADR 0015).
+    redis_url: str | None = None
     client_id: str = "demo-client"
     db_pool_size: int = 10
     log_level: str = "INFO"
@@ -32,6 +34,7 @@ class Settings:
             database_url=_required("CHB_DATABASE_URL"),
             api_key=_api_key(),
             replica_database_url=os.environ.get("CHB_REPLICA_DATABASE_URL", "").strip() or None,
+            redis_url=os.environ.get("CHB_REDIS_URL", "").strip() or None,
             client_id=os.environ.get("CHB_CLIENT_ID", "demo-client"),
             db_pool_size=int(os.environ.get("CHB_DB_POOL_SIZE", "10")),
             log_level=os.environ.get("CHB_LOG_LEVEL", "INFO").upper(),

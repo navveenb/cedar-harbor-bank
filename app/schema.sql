@@ -53,10 +53,23 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE INDEX IF NOT EXISTS ledger_entries_account_history
-    ON ledger_entries (account_id, id DESC);
 CREATE INDEX IF NOT EXISTS ledger_entries_by_transaction
     ON ledger_entries (transaction_id);
+
+-- V3 (Part 15): one index shaped like the history query (app/ledger.py
+-- history_query): rows of one account, newest first by time. It serves the
+-- first page, every next page and statement periods ("my February
+-- transactions") by reading only the rows it returns.
+-- scripts/perf_lab.py shows the plans before and after. Cost: every new entry
+-- updates this index, and it takes disk and memory.
+-- On a large live table, build it with CREATE INDEX CONCURRENTLY instead
+-- (that cannot run inside this multi-statement script; see Part 18).
+CREATE INDEX IF NOT EXISTS ledger_entries_account_created
+    ON ledger_entries (account_id, created_at DESC, id DESC);
+-- V2's history index (account_id, id DESC) is now covered by the one above
+-- (the balance query also finds an account's rows through it). An index that
+-- nothing needs still slows every insert, so it goes.
+DROP INDEX IF EXISTS ledger_entries_account_history;
 
 -- Remembers the outcome of each money-moving request, per client and key.
 CREATE TABLE IF NOT EXISTS idempotency_keys (

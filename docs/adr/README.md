@@ -19,3 +19,12 @@ The sixth question matters most: it says when this decision should change.
 | [0004](0004-concurrency-row-locking.md) | Pessimistic row locking for balance checks | V1 | 7, 11 |
 | [0005](0005-read-routing-and-replication-lag.md) | Read routing: replicas for history, the primary for money decisions | V2 | 14 |
 | [0006](0006-stateless-containers-behind-a-load-balancer.md) | Stateless app containers behind a load balancer | V2 | 14 |
+| [0015](0015-what-may-and-may-never-be-cached.md) | What may and may never be cached (queries first, then a shared cache for history only) | V3 | 15 |
+
+**Numbering.** From V3 on, repo ADRs use the course's ADR register numbers (ADR-015 is
+"What may and may never be cached" in the course and `0015` here). ADRs 0001 to 0006 were
+written before the register was fixed and keep their file numbers; in the course register
+the same decisions sit under other numbers (for example the modular monolith is ADR-008
+and idempotency keys are ADR-011). Money as whole cents is course ADR-005 and "only the
+ledger module writes ledger entries" is course ADR-006; this repo follows both.
+

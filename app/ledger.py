@@ -130,7 +130,7 @@ def reverse(conn: psycopg.Connection, transaction_id: int, description: str = "R
 
 def balance(conn: psycopg.Connection, account_id: str) -> Balance:
     """Compute posted, pending and available balances from the entries."""
-    row = conn.execute(_BALANCE_SQL, {"account_id": account_id}).fetchone()
+    row = conn.execute(BALANCE_SQL, {"account_id": account_id}).fetchone()
     return Balance(
         posted_cents=row["posted_cents"],
         pending_cents=row["pending_cents"],
@@ -139,24 +139,63 @@ def balance(conn: psycopg.Connection, account_id: str) -> Balance:
 
 
 def history(conn: psycopg.Connection, account_id: str, limit: int,
-            before_entry_id: int | None = None) -> list[dict]:
-    """Newest-first entries for an account, with keyset pagination."""
-    return conn.execute(
-        """
+            before_entry_id: int | None = None, from_ts: datetime | None = None,
+            to_ts: datetime | None = None) -> list[dict]:
+    """Newest-first entries for an account, with keyset pagination.
+
+    ``before_entry_id`` is the cursor: the last entry of the previous page.
+    ``from_ts`` (inclusive) and ``to_ts`` (exclusive) limit the page to a
+    statement period.
+    """
+    sql, params = history_query(account_id, limit, before_entry_id, from_ts, to_ts)
+    return conn.execute(sql, params).fetchall()
+
+
+def history_query(account_id: str, limit: int, before_entry_id: int | None = None,
+                  from_ts: datetime | None = None,
+                  to_ts: datetime | None = None) -> tuple[str, dict]:
+    """Build the history SQL with only the filters that are in use.
+
+    V3 (Part 15): the query and its index are designed together. Pages are
+    ordered by (created_at, id), newest first, which is exactly the order of
+    the index ledger_entries_account_created. PostgreSQL can then jump to the
+    start of the period and read 50 rows in order. In V2 the order was by id
+    alone: for an old month the planner walked newer rows and threw them
+    away (scripts/perf_lab.py shows both plans).
+
+    Why fixed fragments instead of one query with "(%(x)s IS NULL OR ...)"?
+    After a few runs psycopg prepares the statement and PostgreSQL may switch
+    to a generic plan that cannot use the index for those OR clauses. Values
+    always travel as parameters, never inside the SQL text.
+    """
+    conditions = ["e.account_id = %(account_id)s"]
+    if before_entry_id is not None:
+        # Keyset pagination: everything strictly older than the cursor entry.
+        conditions.append("(e.created_at, e.id) < (SELECT c.created_at, c.id FROM ledger_entries c"
+                          " WHERE c.id = %(before)s)")
+    if from_ts is not None:
+        conditions.append("e.created_at >= %(from_ts)s")
+    if to_ts is not None:
+        conditions.append("e.created_at < %(to_ts)s")
+    sql = f"""
         SELECT e.id AS entry_id, e.transaction_id, t.kind, e.layer,
                e.amount_cents, t.description, e.created_at
           FROM ledger_entries e
           JOIN ledger_transactions t ON t.id = e.transaction_id
-         WHERE e.account_id = %(account_id)s
-           AND (%(before)s::bigint IS NULL OR e.id < %(before)s::bigint)
-         ORDER BY e.id DESC
+         WHERE {" AND ".join(conditions)}
+         ORDER BY e.created_at DESC, e.id DESC
          LIMIT %(limit)s
-        """,
-        {"account_id": account_id, "before": before_entry_id, "limit": limit},
-    ).fetchall()
+    """
+    params = {"account_id": account_id, "before": before_entry_id,
+              "from_ts": from_ts, "to_ts": to_ts, "limit": limit}
+    return sql, params
 
 
-_BALANCE_SQL = """
+# The balance is computed from every entry of the account, so its cost grows
+# with the account's history. scripts/perf_lab.py measures it. The fix is not a
+# cache (ADR 0015): it is a balance snapshot kept in the same transaction as
+# the entries, a later step, recorded in ADR 0015 under "reconsider".
+BALANCE_SQL = """
 SELECT
     COALESCE(SUM(e.amount_cents) FILTER (WHERE e.layer = 'posted'), 0)::bigint  AS posted_cents,
     COALESCE(SUM(e.amount_cents) FILTER (WHERE e.layer = 'pending'), 0)::bigint AS pending_cents,

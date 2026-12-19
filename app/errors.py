@@ -51,6 +51,11 @@ class IdempotencyKeyReused(BankError):
     status_code = 422
 
 
+class InvalidPeriod(BankError):
+    code = "invalid_period"
+    status_code = 422
+
+
 class MissingIdempotencyKey(BankError):
     code = "idempotency_key_required"
     status_code = 400

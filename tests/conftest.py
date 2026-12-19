@@ -5,6 +5,10 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import os
+import shutil
+import socket
+import subprocess
+import tempfile
 import time
 from contextlib import ExitStack
 
@@ -15,6 +19,7 @@ from psycopg.rows import dict_row
 
 from app import accounts, ledger
 from app.config import Settings
+from app.redis_client import RedisClient, RedisError
 from app.db import Database, apply_schema
 from app.main import create_app
 
@@ -36,6 +41,49 @@ def replica_url() -> str:
     if not url:
         pytest.skip("no streaming replica: set CHB_TEST_REPLICA_URL (scripts/run_tests.sh does)")
     return url
+
+
+@pytest.fixture(scope="session")
+def redis_server():
+    """A throwaway redis-server for the whole test session, stopped by its own pid."""
+    binary = shutil.which("redis-server")
+    if binary is None:
+        pytest.skip("redis-server is not installed")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    workdir = tempfile.mkdtemp(prefix="chb-redis-test-")
+    process = subprocess.Popen(
+        [binary, "--port", str(port), "--bind", "127.0.0.1", "--dir", workdir,
+         "--save", "", "--appendonly", "no"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    url = f"redis://127.0.0.1:{port}/0"
+    client = RedisClient(url, timeout_s=0.5)
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            client.ping()
+            break
+        except RedisError:
+            if time.monotonic() > deadline:
+                process.kill()
+                raise
+            time.sleep(0.05)
+    client.close()
+    yield url
+    process.terminate()
+    process.wait(timeout=10)
+    shutil.rmtree(workdir, ignore_errors=True)
+
+
+@pytest.fixture
+def redis_url(redis_server: str) -> str:
+    """The test Redis, emptied before each test."""
+    client = RedisClient(redis_server, timeout_s=0.5)
+    client.execute("FLUSHALL")
+    client.close()
+    return redis_server
 
 
 @pytest.fixture

@@ -40,7 +40,8 @@ Every read in `app/reads.py` declares what it needs, and `app/db.py` routes it:
   even though the balance does. The UI should show the confirmation from the transfer answer.
 - A newly opened account may briefly be missing on the replica, so its history can 404 for
   a moment. (V2 does not handle this; see the exercise below.)
-- Balance reads still load the primary. V3 (Part 15) makes them cheaper.
+- Balance reads still load the primary. V3 (Part 15) fixes slow queries and records why
+  balances are never cached; a balance snapshot is the next step (ADR 0015).
 - If the replica host hangs instead of refusing connections, each history read waits for
   the connect timeout before falling back. A circuit breaker arrives with V7 (Part 26).
 
