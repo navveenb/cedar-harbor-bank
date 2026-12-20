@@ -24,6 +24,10 @@ of the course, so you can see exactly what changed and why.
 Switch with `git checkout v1`, `git checkout v2` and so on (and back with `git checkout main`).
 Each tag has its own README, tests and Docker Compose file for that stage.
 
+## Course toolkit
+
+The course downloads (templates, calculators, guides and capstone files) are in [`toolkit/`](toolkit/README.md), one folder per course part.
+
 ## What is in V1
 
 - **Accounts** for synthetic customers, plus two internal accounts (a funding source for

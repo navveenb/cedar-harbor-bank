@@ -1,0 +1,195 @@
+openapi: 3.0.3
+info:
+  title: Cedar Harbor rail gateway API v1 (MOCK payment network, checkpoint V5 onward)
+  version: "1"
+  description: |
+    The Architect's Toolkit · System Design for the AI Era · Navveen Balani.
+
+    The one service split out of the modular monolith in Part 17 (ADR-017). Written from
+    services/rail_gateway/app.py and the consumer-driven contract
+    tests/contracts/rail_gateway_v1.json at tag v8. The gateway owns its data (its own
+    schema in the simulator, its own database in production) and imports nothing from the
+    bank. The bank calls it with a service key; the gateway reports outcomes back through
+    a signed webhook (see callbacks). Cedar Harbor Bank is a fictional educational
+    simulator; the network behind this gateway is a mock.
+
+    Idempotency: payment_ref is the rail's idempotency key. The same instruction sent again
+    is the same payment (the gateway counts it, it does not pay twice).
+
+    How the bank's client treats answers (app/rail_client.py, Part 17):
+    connect timeout 0.5 s, read timeout 2 s. Connection refused or 503: not accepted,
+    retry later. Read timeout, dropped connection or other 5xx after the request was sent:
+    outcome unknown, ask GET /v1/rail-payments/{payment_ref} before anything else.
+    Other 4xx: invalid, dead letter. A circuit breaker opens after five failures in a row
+    and lets one trial call through after ten seconds.
+servers:
+  - url: http://localhost:8100
+    description: Local simulator
+security:
+  - serviceKey: []
+paths:
+  /health:
+    get:
+      summary: Liveness and the current chaos settings
+      security: []
+      responses:
+        "200":
+          description: Up
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: {type: string, example: ok}
+                  service: {type: string, example: rail-gateway}
+                  chaos: {$ref: "#/components/schemas/Chaos"}
+
+  /v1/rail-payments:
+    post:
+      summary: Submit a payment instruction (idempotent on payment_ref)
+      description: |
+        Accepted instructions get 202. The outcome (settled or rejected) arrives later by
+        webhook, at least once. A payee id starting with ben_closed is rejected with
+        reason account_closed, so failures can be practised.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/Instruction"}
+            example:
+              payment_ref: pay_42
+              rail: rtp
+              beneficiary_id: ben_landlord
+              amount_cents: 12345
+              currency: USD
+      responses:
+        "202":
+          description: Accepted (also for a repeat of the same payment_ref, which returns the original record)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [payment_ref, rail_reference, status]
+                properties:
+                  payment_ref: {type: string, example: pay_42}
+                  rail_reference: {type: string}
+                  status: {type: string, enum: [accepted]}
+        "401":
+          description: Missing or invalid X-Service-Key
+        "422":
+          description: Invalid instruction (for example amount_cents 0 or not an integer)
+        "503":
+          description: Refused; the instruction was NOT taken. Retrying later is safe.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error: {type: string, example: rail temporarily unavailable}
+      callbacks:
+        paymentOutcome:
+          "http://localhost:8000/v1/webhooks/payment-rail":
+            post:
+              summary: Outcome webhook to the bank (the URL is the gateway setting bank_webhook_url)
+              description: |
+                Signed with the shared webhook secret: X-Rail-Signature is "sha256="
+                followed by the hex HMAC-SHA256 of the raw body. Delivered at least once;
+                the same event_id can arrive again. The bank stores it in its inbox keyed
+                on event_id and acknowledges duplicates with 200. Known gap: no timestamp
+                is signed, so a captured webhook could be replayed (ADR-017); a real
+                integration signs the time as well.
+              parameters:
+                - name: X-Rail-Signature
+                  in: header
+                  required: true
+                  schema: {type: string, pattern: "^sha256=[0-9a-f]{64}$"}
+              requestBody:
+                required: true
+                content:
+                  application/json:
+                    schema: {$ref: "#/components/schemas/OutcomeEvent"}
+              responses:
+                "200":
+                  description: Received (accepted or duplicate)
+
+  /v1/rail-payments/{payment_ref}:
+    get:
+      summary: What the rail knows about an instruction; used after a timeout
+      description: |
+        The status inquiry from Part 11, used by the saga after a timeout and by the
+        reconciliation job every 30 seconds for payments stuck in "sent". 404 means the
+        instruction never reached the rail, so sending it again with the same payment_ref
+        is safe.
+      parameters:
+        - name: payment_ref
+          in: path
+          required: true
+          schema: {type: string, pattern: "^pay_[0-9]{1,18}$"}
+      responses:
+        "200":
+          description: The outcome, in the same shape as the webhook event
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OutcomeEvent"}
+        "401":
+          description: Missing or invalid X-Service-Key
+        "404":
+          description: No such instruction; it never reached the rail
+
+  /v1/chaos:
+    put:
+      summary: SIMULATOR ONLY. Make the mock network slow, failing, duplicating or silent.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ChaosUpdate"}
+      responses:
+        "200":
+          description: The new chaos settings
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Chaos"}
+        "401":
+          description: Missing or invalid X-Service-Key
+
+components:
+  securitySchemes:
+    serviceKey:
+      type: apiKey
+      in: header
+      name: X-Service-Key
+      description: Shared service key, compared in constant time (simulator). Production design is service identity under ADR-025.
+  schemas:
+    Instruction:
+      type: object
+      required: [payment_ref, rail, beneficiary_id, amount_cents]
+      properties:
+        payment_ref: {type: string, pattern: "^pay_[0-9]{1,18}$", description: The bank's permanent payment reference; the rail's idempotency key}
+        rail: {type: string, enum: [ach, rtp, fednow]}
+        beneficiary_id: {type: string, pattern: "^ben_[a-z0-9_]{1,40}$"}
+        amount_cents: {type: integer, minimum: 1, description: Strict integer cents}
+        currency: {type: string, enum: [USD], default: USD}
+    OutcomeEvent:
+      type: object
+      required: [event_id, payment_ref, rail_reference, outcome, reason]
+      properties:
+        event_id: {type: string, description: '"<rail_reference>-outcome": stable, so a resend is recognisable'}
+        payment_ref: {type: string}
+        rail_reference: {type: string}
+        outcome: {type: string, enum: [settled, rejected]}
+        reason: {type: string, example: account_closed}
+    Chaos:
+      type: object
+      properties:
+        latency_ms: {type: integer, description: Extra time before answering an accepted instruction (the case where a client timeout hides a payment that did happen)}
+        failure_rate: {type: number, description: Share of instructions answered 503}
+        duplicate_rate: {type: number, description: Share of outcome webhooks sent twice}
+        deliver_webhooks: {type: boolean, description: False means outcomes are never pushed (lost webhooks)}
+    ChaosUpdate:
+      type: object
+      properties:
+        latency_ms: {type: integer, minimum: 0, maximum: 60000}
+        failure_rate: {type: number, minimum: 0, maximum: 1}
+        duplicate_rate: {type: number, minimum: 0, maximum: 1}
+        deliver_webhooks: {type: boolean}

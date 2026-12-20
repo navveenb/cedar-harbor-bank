@@ -1,0 +1,891 @@
+openapi: 3.0.3
+info:
+  title: Cedar Harbor Bank API (educational simulator, checkpoint V8)
+  version: "8.0"
+  description: |
+    The Architect's Toolkit · System Design for the AI Era · Navveen Balani.
+
+    Written from the routes in the course repository at tag v8 (app/api.py, app/api_v2.py,
+    app/api_ai.py, app/api_ops.py, app/schemas.py, app/errors.py). Cedar Harbor Bank is a
+    fictional educational simulator: synthetic data, mock payment networks, card processor
+    and identity checks. Not a real or deployable bank.
+
+    Conventions taught in the course:
+    - Money is whole cents with a currency (ADR-005). Amounts are strict integers:
+      1050 is accepted, 10.50 and "1050" are rejected.
+    - Every money-moving request carries an Idempotency-Key (ADR-011). Same key and body:
+      the stored answer, with Idempotent-Replayed: true. Same key, different body: 422
+      idempotency_key_reused. Missing key: 400 idempotency_key_required.
+    - Versions live in the path (ADR-017). /v1 is the V1 to V4 contract and is frozen.
+      /v2 carries money as an amount object with its currency, string ids and the saga's
+      steps. The same /v1 routes are also served without a prefix, marked deprecated, with
+      the headers Deprecation: true and Link: </v1{path}>; rel="successor-version".
+    - Errors are JSON: {"error": {"code": "...", "message": "..."}}. Request validation
+      errors use the framework's default 422 shape ({"detail": [...]}).
+    - Authentication in the simulator is one shared key in X-API-Key, checked in constant
+      time. A production bank replaces it (ADR-025).
+servers:
+  - url: http://localhost:8000
+    description: Local simulator (docker compose or the dev scripts)
+tags:
+  - name: health
+  - name: money (v1, frozen)
+  - name: payments (v2)
+  - name: reads
+  - name: partner webhooks
+  - name: cards and AI use cases (v2)
+  - name: operations
+security:
+  - apiKey: []
+paths:
+  /health:
+    get:
+      tags: [health]
+      summary: Liveness and database reachability. No authentication, no customer data.
+      description: |
+        503 only when the primary is down. Without a replica or the cache the app still
+        works (reads fall back to the primary) and reports "degraded". From V7 the body
+        names the writer region and its epoch.
+      security: []
+      responses:
+        "200":
+          description: Primary reachable (status ok or degraded)
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Health"}
+        "503":
+          description: Primary database down
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Health"}
+
+  /v1/transfers:
+    post:
+      tags: [money (v1, frozen)]
+      summary: Move money between two Cedar Harbor accounts, exactly once per Idempotency-Key
+      description: |
+        One database transaction claims the key, locks every account in id order, checks
+        funds, posts the double-entry ledger transaction and stores the answer.
+        Business rejections (unknown account, insufficient funds, currency mismatch) are
+        stored under the key, so a retry gets the same answer. Infrastructure errors are
+        not stored, so a retry runs again.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/TransferRequest"}
+            example:
+              from_account_id: acc_alice
+              to_account_id: acc_bob
+              amount_cents: 50000
+              description: Rent share
+      responses:
+        "201":
+          description: Posted (or a replay of the stored answer)
+          headers:
+            Idempotent-Replayed: {$ref: "#/components/headers/IdempotentReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/TransferResponse"}
+        "400": {$ref: "#/components/responses/IdempotencyKeyRequired"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "422": {$ref: "#/components/responses/MoneyRejected"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+
+  /v1/payments:
+    post:
+      tags: [money (v1, frozen)]
+      summary: Pay a payee at another bank over a (mock) rail. Asynchronous (V4).
+      description: |
+        202 Accepted means the money is held in the ledger and the payment is queued,
+        not that it has arrived. One transaction claims the key, places the hold, writes
+        the payment (status pending) and adds a payment.submitted event to the outbox.
+        When the queue is too deep the API answers 503 payments_busy before reserving
+        anything (backpressure); retry later with the same key.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PaymentRequest"}
+            example:
+              from_account_id: acc_alice
+              rail: rtp
+              beneficiary_id: ben_landlord
+              amount_cents: 50000
+      responses:
+        "202":
+          description: Accepted; poll GET /v1/payments/{payment_id} for the outcome
+          headers:
+            Idempotent-Replayed: {$ref: "#/components/headers/IdempotentReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/PaymentResponse"}
+        "400": {$ref: "#/components/responses/IdempotencyKeyRequired"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "422": {$ref: "#/components/responses/MoneyRejected"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+
+  /v1/payments/{payment_id}:
+    get:
+      tags: [money (v1, frozen)]
+      summary: A payment's status (pending, sent, settled or failed)
+      parameters:
+        - name: payment_id
+          in: path
+          required: true
+          schema: {type: integer, minimum: 1}
+      responses:
+        "200":
+          description: The payment
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/PaymentResponse"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/accounts/{account_id}/balance:
+    get:
+      tags: [reads]
+      summary: Posted, pending and available balance, always read on the primary
+      description: |
+        A strong read: the available balance approves payments, so it is never served
+        from a replica or a cache (ADR-015). The X-Read-Source header says where it was
+        read.
+      parameters:
+        - $ref: "#/components/parameters/AccountId"
+      responses:
+        "200":
+          description: Balance in whole cents
+          headers:
+            X-Read-Source: {$ref: "#/components/headers/ReadSource"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/BalanceResponse"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/accounts/{account_id}/transactions:
+    get:
+      tags: [reads]
+      summary: Transaction history, newest first (v1 default page size 50, frozen)
+      description: |
+        An eventual read: served from the read replica when there is one (else the
+        primary), and from the shared history cache for 30 seconds when it is on. Keyset
+        pagination: pass next_before as ?before= for the next, older page.
+      parameters:
+        - $ref: "#/components/parameters/AccountId"
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 200, default: 50}
+        - $ref: "#/components/parameters/Before"
+        - $ref: "#/components/parameters/FromDate"
+        - $ref: "#/components/parameters/ToDate"
+      responses:
+        "200":
+          description: One page of history
+          headers:
+            X-Read-Source: {$ref: "#/components/headers/ReadSource"}
+            X-Cache: {$ref: "#/components/headers/Cache"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/HistoryResponse"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "422": {$ref: "#/components/responses/InvalidPeriod"}
+
+  /v1/webhooks/payment-rail:
+    post:
+      tags: [partner webhooks]
+      summary: The rail gateway reports a payment outcome (V5). Signed; may arrive twice.
+      description: |
+        Authenticated by signature, not by X-API-Key. X-Rail-Signature is "sha256="
+        followed by the hex HMAC-SHA256 of the raw body, keyed with the shared webhook
+        secret, compared in constant time. The event is only queued here (inbox keyed on
+        the rail's event_id); the worker applies it. A duplicate is acknowledged with 200
+        too, otherwise the sender keeps retrying. Known gap (ADR-017): the signature has no
+        timestamp, so a captured webhook could be replayed; the duplicate checks make that
+        harmless here, and a real integration also signs the time.
+      security: []
+      parameters:
+        - name: X-Rail-Signature
+          in: header
+          required: true
+          schema: {type: string, pattern: "^sha256=[0-9a-f]{64}$"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/RailEvent"}
+      responses:
+        "200":
+          description: Received (accepted, or recognised as a duplicate)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accepted, duplicate]
+                properties:
+                  accepted: {type: boolean}
+                  duplicate: {type: boolean}
+        "400":
+          description: Malformed event (code invalid_event)
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401":
+          description: Missing or invalid signature (code webhook_rejected)
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v2/payments:
+    post:
+      tags: [payments (v2)]
+      summary: Pay a payee at another bank; money as an amount with its currency (V5)
+      description: |
+        The same use case as /v1/payments: one payment, two representations. A payment
+        made through v2 can be read through v1, and one idempotency key means one payment
+        across both versions.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PaymentRequestV2"}
+            example:
+              from_account_id: acc_alice
+              amount: {value_cents: 50000, currency: USD}
+              payee: {beneficiary_id: ben_landlord, rail: fednow}
+      responses:
+        "202":
+          description: Accepted
+          headers:
+            Idempotent-Replayed: {$ref: "#/components/headers/IdempotentReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/PaymentV2"}
+        "400": {$ref: "#/components/responses/IdempotencyKeyRequired"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "422": {$ref: "#/components/responses/MoneyRejected"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+
+  /v2/payments/{payment_ref}:
+    get:
+      tags: [payments (v2)]
+      summary: A payment with its saga log (reserve, send to rail, settle or compensate)
+      parameters:
+        - name: payment_ref
+          in: path
+          required: true
+          schema: {type: string, pattern: "^pay_[0-9]{1,18}$"}
+      responses:
+        "200":
+          description: The payment and its steps
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/PaymentV2"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v2/accounts/{account_id}/transactions:
+    get:
+      tags: [reads]
+      summary: Transaction history; v2 sends 20 rows unless asked for more (V8, the spec's data budget)
+      parameters:
+        - $ref: "#/components/parameters/AccountId"
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 200, default: 20}
+        - $ref: "#/components/parameters/Before"
+        - $ref: "#/components/parameters/FromDate"
+        - $ref: "#/components/parameters/ToDate"
+      responses:
+        "200":
+          description: One page of history
+          headers:
+            X-Read-Source: {$ref: "#/components/headers/ReadSource"}
+            X-Cache: {$ref: "#/components/headers/Cache"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/HistoryResponse"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "422": {$ref: "#/components/responses/InvalidPeriod"}
+
+  /v2/card-authorizations:
+    post:
+      tags: [cards and AI use cases (v2)]
+      summary: MOCK card network asks whether a debit card may pay (Stage 7, Part 20)
+      description: |
+        One transaction claims the key, runs the fraud screen (hard rules, one model score
+        through the AI gateway, rules decide), records the decision and, if approved,
+        places a hold through the ledger module. A retry with the same key gets the same
+        decision and one hold. The fraud block is for this internal API; a card network
+        would see only the status and the code.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/CardAuthorizationRequest"}
+      responses:
+        "201":
+          description: Decision recorded (approved or declined)
+          headers:
+            Idempotent-Replayed: {$ref: "#/components/headers/IdempotentReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/CardAuthorization"}
+        "400": {$ref: "#/components/responses/IdempotencyKeyRequired"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+  /v2/kyc/applications:
+    post:
+      tags: [cards and AI use cases (v2)]
+      summary: Open an account application (Stage 8, Part 21); rules and people decide
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/KycApplicationRequest"}
+      responses:
+        "201":
+          description: Application recorded, decided by a rule or queued for a person
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/KycApplication"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+  /v2/kyc/applications/{application_ref}:
+    get:
+      tags: [cards and AI use cases (v2)]
+      summary: An application's status and who decided
+      parameters:
+        - name: application_ref
+          in: path
+          required: true
+          schema: {type: string, pattern: "^kyc_[0-9]{1,18}$"}
+      responses:
+        "200":
+          description: The application
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/KycApplication"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v2/support/questions:
+    post:
+      tags: [cards and AI use cases (v2)]
+      summary: Ask the support assistant (Stage 9, Part 22); answers cite their sources or hand over
+      description: |
+        DEMO ONLY: the asking customer comes from the X-Demo-Customer-ID header. A real
+        bank takes it from the signed-in session, never from anything the caller can type
+        (Part 25, the confused deputy).
+      parameters:
+        - name: X-Demo-Customer-ID
+          in: header
+          required: false
+          schema: {type: string, pattern: "^cus_[a-z0-9_]{1,40}$"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [question]
+              properties:
+                question: {type: string, minLength: 3, maxLength: 500}
+      responses:
+        "200":
+          description: An answer with citations, or a hand-over to a person
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SupportAnswer"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+  /v2/disputes:
+    post:
+      tags: [cards and AI use cases (v2)]
+      summary: Open a dispute case (Stage 10, Part 23); rules set the deadlines now
+      description: |
+        One transaction creates the case, sets its Regulation E deadlines by rules
+        (simplified for teaching) and adds an event to the outbox. The worker's fenced
+        agent prepares the case file; a named person decides.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/DisputeRequest"}
+      responses:
+        "202":
+          description: Case opened
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DisputeCase"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "422":
+          description: The case cannot be opened (code invalid_request)
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v2/disputes/{case_ref}:
+    get:
+      tags: [cards and AI use cases (v2)]
+      summary: A dispute case with its deadlines, case file and decision
+      parameters:
+        - name: case_ref
+          in: path
+          required: true
+          schema: {type: string, pattern: "^dsp_[0-9]{1,18}$"}
+      responses:
+        "200":
+          description: The case
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DisputeCase"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v2/ai/usage:
+    get:
+      tags: [operations]
+      summary: Calls, outcomes, tokens, simulated cost and energy per use case and model, last 24 h
+      responses:
+        "200":
+          description: Usage summary from the AI gateway's call log
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  since_hours: {type: integer, example: 24}
+                  simulated: {type: boolean, example: true}
+                  rows:
+                    type: array
+                    items: {type: object, additionalProperties: true}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+  /metrics:
+    get:
+      tags: [operations]
+      summary: Metrics in text form (V7). Labels use route templates, never real account ids.
+      security: []
+      responses:
+        "200":
+          description: Metrics text
+          content:
+            text/plain:
+              schema: {type: string}
+
+  /ops/status:
+    get:
+      tags: [operations]
+      summary: SLOs, business checks ("is the money right?") and alerts (V7)
+      responses:
+        "200":
+          description: Operations status
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+components:
+  securitySchemes:
+    apiKey:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: Demo authentication only (one shared key). Production design is ADR-025.
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: |
+        Created by the client when the customer first presses send, saved before the
+        request is sent, and reused for every retry of that intent. 1 to 255 printable
+        ASCII characters, no spaces. Scoped per client.
+      schema: {type: string, pattern: "^[\\x21-\\x7e]{1,255}$"}
+      example: rent-2026-12
+    AccountId:
+      name: account_id
+      in: path
+      required: true
+      schema: {$ref: "#/components/schemas/AccountId"}
+    Before:
+      name: before
+      in: query
+      description: Entry id to page before (keyset pagination)
+      schema: {type: integer, minimum: 1}
+    FromDate:
+      name: from_date
+      in: query
+      description: First day (UTC) of a statement period
+      schema: {type: string, format: date}
+    ToDate:
+      name: to_date
+      in: query
+      description: Last day (UTC) of a statement period; must not be before from_date
+      schema: {type: string, format: date}
+
+  headers:
+    IdempotentReplayed:
+      description: Present and "true" when this is the stored answer to an earlier request with the same key
+      schema: {type: string, enum: ["true"]}
+    ReadSource:
+      description: Where the data was read (primary, replica or cache)
+      schema: {type: string}
+    Cache:
+      description: hit, miss or off
+      schema: {type: string, enum: [hit, miss, "off"]}
+    RetryAfter:
+      description: Seconds to wait before retrying with the same Idempotency-Key
+      schema: {type: integer}
+
+  responses:
+    IdempotencyKeyRequired:
+      description: Missing or malformed Idempotency-Key (code idempotency_key_required)
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+          example:
+            error: {code: idempotency_key_required, message: "an Idempotency-Key header (1-255 printable characters) is required"}
+    Unauthorized:
+      description: Missing or invalid X-API-Key (code unauthorized)
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    NotFound:
+      description: Unknown account, payment, application or case (codes account_not_found, payment_not_found, not_found)
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    InvalidPeriod:
+      description: from_date is after to_date (code invalid_period), or a parameter failed validation
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    MoneyRejected:
+      description: |
+        A business rejection, stored under the key so a retry gets the same answer
+        (unknown_account, insufficient_funds, currency_mismatch); or idempotency_key_reused
+        (same key, different body); or a request that failed validation.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+          examples:
+            insufficient_funds:
+              value: {error: {code: insufficient_funds, message: "account acc_alice has insufficient available funds"}}
+            idempotency_key_reused:
+              value: {error: {code: idempotency_key_reused, message: "this Idempotency-Key was already used with a different request body"}}
+    Unavailable:
+      description: |
+        Nothing was stored under the key, so a retry with the same key is always safe.
+        database_unavailable: the primary cannot be reached. payments_busy: backpressure,
+        the payment queue is too deep (Retry-After 5). write_fenced: writes are moving to
+        another region during a failover (Retry-After 1).
+      headers:
+        Retry-After: {$ref: "#/components/headers/RetryAfter"}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+          examples:
+            database_unavailable:
+              value: {error: {code: database_unavailable, message: "the database is unavailable; retry later"}}
+            payments_busy:
+              value: {error: {code: payments_busy, message: "payments are queued faster than they are sent; retry shortly"}}
+            write_fenced:
+              value: {error: {code: write_fenced, message: "writes are moving to another region; retry shortly"}}
+
+  schemas:
+    AccountId:
+      type: string
+      pattern: "^acc_[a-z0-9_]{1,40}$"
+    BeneficiaryId:
+      type: string
+      pattern: "^ben_[a-z0-9_]{1,40}$"
+      description: Synthetic payee id; never a real account or routing number
+    PositiveCents:
+      type: integer
+      minimum: 1
+      maximum: 100000000
+      description: Whole cents, strict integer ($1,000,000.00 per transfer in the simulator)
+    Description:
+      type: string
+      maxLength: 140
+    Rail:
+      type: string
+      enum: [ach, rtp, fednow]
+    Money:
+      type: object
+      additionalProperties: false
+      required: [value_cents, currency]
+      properties:
+        value_cents: {$ref: "#/components/schemas/PositiveCents"}
+        currency:
+          type: string
+          enum: [USD]
+          description: The simulator holds USD only; the contract is ready for more
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: {type: string}
+            message: {type: string}
+    Health:
+      type: object
+      properties:
+        status: {type: string, enum: [ok, degraded]}
+        instance: {type: string}
+        release: {type: string}
+        databases: {type: object, additionalProperties: {type: string}}
+        cache: {type: string}
+        writer:
+          type: object
+          description: V7 multi-region only
+          properties:
+            region: {type: string, nullable: true}
+            epoch: {type: integer}
+            reason: {type: string}
+    TransferRequest:
+      type: object
+      additionalProperties: false
+      required: [from_account_id, to_account_id, amount_cents]
+      properties:
+        from_account_id: {$ref: "#/components/schemas/AccountId"}
+        to_account_id: {$ref: "#/components/schemas/AccountId"}
+        amount_cents: {$ref: "#/components/schemas/PositiveCents"}
+        description: {$ref: "#/components/schemas/Description"}
+      description: from_account_id and to_account_id must differ
+    TransferResponse:
+      type: object
+      required: [transfer_id, status, from_account_id, to_account_id, amount_cents, currency, description, created_at]
+      properties:
+        transfer_id: {type: integer}
+        status: {type: string, example: posted}
+        from_account_id: {type: string}
+        to_account_id: {type: string}
+        amount_cents: {type: integer}
+        currency: {type: string, example: USD}
+        description: {type: string}
+        created_at: {type: string, format: date-time}
+    PaymentRequest:
+      type: object
+      additionalProperties: false
+      required: [from_account_id, rail, beneficiary_id, amount_cents]
+      properties:
+        from_account_id: {$ref: "#/components/schemas/AccountId"}
+        rail: {$ref: "#/components/schemas/Rail"}
+        beneficiary_id: {$ref: "#/components/schemas/BeneficiaryId"}
+        amount_cents: {$ref: "#/components/schemas/PositiveCents"}
+        description: {$ref: "#/components/schemas/Description"}
+    PaymentResponse:
+      type: object
+      properties:
+        payment_id: {type: integer}
+        status: {type: string, enum: [pending, sent, settled, failed]}
+        from_account_id: {type: string}
+        rail: {$ref: "#/components/schemas/Rail"}
+        beneficiary_id: {type: string}
+        amount_cents: {type: integer}
+        currency: {type: string}
+        description: {type: string}
+        rail_reference: {type: string, nullable: true}
+        failure_reason: {type: string, nullable: true}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    PaymentRequestV2:
+      type: object
+      additionalProperties: false
+      required: [from_account_id, amount, payee]
+      properties:
+        from_account_id: {$ref: "#/components/schemas/AccountId"}
+        amount: {$ref: "#/components/schemas/Money"}
+        payee:
+          type: object
+          additionalProperties: false
+          required: [beneficiary_id, rail]
+          properties:
+            beneficiary_id: {$ref: "#/components/schemas/BeneficiaryId"}
+            rail: {$ref: "#/components/schemas/Rail"}
+        description: {$ref: "#/components/schemas/Description"}
+    SagaStep:
+      type: object
+      properties:
+        step: {type: string}
+        outcome: {type: string}
+        detail: {type: string}
+        at: {type: string, format: date-time}
+    PaymentV2:
+      type: object
+      properties:
+        id: {type: string, pattern: "^pay_[0-9]+$", description: Opaque string id, so ids can change form later}
+        status: {type: string, enum: [pending, sent, settled, failed]}
+        from_account_id: {type: string}
+        amount: {$ref: "#/components/schemas/Money"}
+        payee:
+          type: object
+          properties:
+            beneficiary_id: {type: string}
+            rail: {$ref: "#/components/schemas/Rail"}
+        description: {type: string}
+        rail_reference: {type: string, nullable: true}
+        failure_reason: {type: string, nullable: true}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        steps:
+          type: array
+          nullable: true
+          description: The saga log, on GET only
+          items: {$ref: "#/components/schemas/SagaStep"}
+    BalanceResponse:
+      type: object
+      required: [account_id, currency, posted_cents, pending_cents, available_cents]
+      properties:
+        account_id: {type: string}
+        currency: {type: string}
+        posted_cents: {type: integer}
+        pending_cents: {type: integer}
+        available_cents: {type: integer, description: Posted plus open hold debits}
+    HistoryEntry:
+      type: object
+      properties:
+        entry_id: {type: integer}
+        transaction_id: {type: integer}
+        kind: {type: string, enum: [deposit, transfer, hold, hold_capture, hold_release, reversal, interest]}
+        layer: {type: string, enum: [pending, posted]}
+        amount_cents: {type: integer, description: Negative is a debit, positive a credit}
+        description: {type: string}
+        created_at: {type: string, format: date-time}
+    HistoryResponse:
+      type: object
+      required: [account_id, entries, next_before]
+      properties:
+        account_id: {type: string}
+        entries:
+          type: array
+          items: {$ref: "#/components/schemas/HistoryEntry"}
+        next_before:
+          type: integer
+          nullable: true
+          description: Pass as ?before= to get the next (older) page; null when done
+    RailEvent:
+      type: object
+      required: [event_id, payment_ref, rail_reference, outcome]
+      properties:
+        event_id: {type: string, description: Stable per outcome, so a resend is recognisable}
+        payment_ref: {type: string, example: pay_42}
+        rail_reference: {type: string}
+        outcome: {type: string, enum: [settled, rejected]}
+        reason: {type: string, example: account_closed}
+    CardAuthorizationRequest:
+      type: object
+      additionalProperties: false
+      required: [account_id, merchant_id, amount, channel, location]
+      properties:
+        account_id: {$ref: "#/components/schemas/AccountId"}
+        merchant_id: {type: string, pattern: "^mrc_[a-z0-9_]{1,40}$"}
+        amount: {$ref: "#/components/schemas/Money"}
+        channel: {type: string, enum: [chip, contactless, online]}
+        location: {type: string, minLength: 2, maxLength: 60}
+    CardAuthorization:
+      type: object
+      properties:
+        id: {type: string, example: auth_7}
+        status: {type: string, enum: [approved, declined]}
+        decline_code: {type: string, nullable: true}
+        account_id: {type: string}
+        merchant_id: {type: string}
+        amount: {$ref: "#/components/schemas/Money"}
+        hold_transaction_id: {type: integer, nullable: true}
+        fraud:
+          type: object
+          description: Internal API only
+          properties:
+            decision_id: {type: integer}
+            outcome: {type: string, enum: [approve, review, decline]}
+            decided_by: {type: string, enum: [hard_rule, rules_and_model, rules_only]}
+            score: {type: number, nullable: true}
+            model_version: {type: string, nullable: true}
+            reasons: {type: array, items: {type: string}}
+    KycApplicationRequest:
+      type: object
+      additionalProperties: false
+      required: [applicant, document_text]
+      properties:
+        applicant:
+          type: object
+          additionalProperties: false
+          required: [full_name, date_of_birth, address]
+          properties:
+            full_name: {type: string, minLength: 2, maxLength: 80}
+            date_of_birth: {type: string, format: date}
+            address: {type: string, minLength: 5, maxLength: 120}
+        document_text:
+          type: string
+          minLength: 10
+          maxLength: 4000
+          description: SYNTHETIC identity document, as text (what OCR of a scan would give)
+    KycApplication:
+      type: object
+      properties:
+        id: {type: string, example: kyc_3}
+        status: {type: string}
+        decided_by:
+          type: string
+          nullable: true
+          description: A rule ("rule:...") or a named person ("person:..."); never a model or an agent
+        reasons: {type: array, items: {type: string}}
+        mode: {type: string, enum: ["off", shadow, assist]}
+        read_by_model: {type: string, nullable: true}
+    SupportAnswer:
+      type: object
+      additionalProperties: true
+      required: [answered, handed_over, answer, citations]
+      properties:
+        answered: {type: boolean}
+        handed_over: {type: boolean}
+        reason: {type: string, description: Why it was handed to a person}
+        answer: {type: string}
+        citations:
+          type: array
+          items:
+            type: object
+            properties:
+              passage: {type: string}
+              title: {type: string}
+    DisputeRequest:
+      type: object
+      additionalProperties: false
+      required: [account_id, authorization_id, statement]
+      properties:
+        account_id: {$ref: "#/components/schemas/AccountId"}
+        authorization_id: {type: string, pattern: "^auth_[0-9]{1,18}$"}
+        statement: {type: string, minLength: 1, maxLength: 1000}
+    DisputeCase:
+      type: object
+      properties:
+        id: {type: string, example: dsp_1}
+        status: {type: string}
+        account_id: {type: string}
+        authorization_id: {type: string}
+        provisional_credit_due: {type: string, format: date, description: Set by rules; a trigger refuses later changes}
+        investigation_due: {type: string, format: date, description: Set by rules; a trigger refuses later changes}
+        deadline_rule: {type: string}
+        case_file: {type: object, nullable: true, additionalProperties: true}
+        decided_by: {type: string, nullable: true, description: 'Always "person:..."'}
+        decision: {type: string, nullable: true}
