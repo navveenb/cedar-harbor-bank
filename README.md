@@ -625,7 +625,7 @@ not "limit" (safe; costs a person's time). People decided both thresholds with t
 | What | Run | What it shows |
 |---|---|---|
 | The build gates, in order, with a pass or fail table | `python3 -m scripts.gates` (about 4 minutes; `--json-out` keeps the table) | tests, invariant tests, duplication, complexity, secrets, migration safety, AI evaluations, performance smoke, cost and carbon |
-| A CI workflow that runs the gates | `.github/workflows/gates.yml` | **Not run here**: the build environment has no CI runner. Untested |
+| A CI workflow that runs the gates | `.github/workflows/gates.yml` | Runs the nine gates on GitHub's machines for every pull request and every push to `main`; it passed at commit d0d3bbc |
 | The go-live review, generated from real checks | `python3 -m scripts.go_live_review` (about 15 s) | 24 items, pass, fail or manual: GO for the learning environment, NO-GO for production (the production security controls are not built) |
 | Release gates with a canary | `python3 -m scripts.canary` (about 15 s) | 8.1 promoted; 8.2 (history fails) rolled back on error rate 35%; 8.3 (moves double) rolled back on `confirmed_amount_mismatch` with every HTTP answer a success, then 43 transfers corrected |
 | The failure segment: a deployment corrupts transaction records | `python3 -m scripts.bad_deploy_demo` (about 5 s; needs initdb and pg_basebackup) | the gate blocks the migration; the database refuses the plain UPDATE; forced through, the checks see unbalanced transactions and a changed fingerprint; point-in-time restore to the named restore point (0.3 s here) and replay by idempotency key; a code bug corrected by reversal and re-post |
@@ -971,7 +971,7 @@ tests/              pytest suite; V8: acceptance/ (owned by people), contracts/,
 evals/              V8: labelled synthetic case sets and pass thresholds (owned by people)
 budgets.json        V8: performance, energy, AI cost, complexity and duplication budgets
 AGENTS.md           V8: the rules for AI coding agents in this repo
-.github/            V8: CODEOWNERS and the gates workflow (not run here)
+.github/            V8: CODEOWNERS and the gates workflow (runs on GitHub)
 docs/adr/           architecture decision records, numbered like the course ADR register
                     (repo-only decisions from 0101; map in docs/adr/README.md)
 docs/performance/   measured query plans
@@ -1030,7 +1030,7 @@ runs: `/metrics` is scraped by nobody, alerts are evaluated when `/ops/status` i
 the dashboard is a static page. Metrics are per instance and reset on restart. Incident
 response and postmortems are taught in Part 31, not simulated.
 
-V8: the gates run locally; the CI workflow is written but not run (no runner here), and
+V8: the gates run locally and in the CI workflow on GitHub (passing since commit d0d3bbc), and
 branch protection is the code host's job. Two acceptance scenarios are not built (a payment
 held for fraud review, an ACH payment after the cut-off). The chaos finding (payments
 dead-lettered after a short rail outage) is recorded, not fixed. The canary's load balancer

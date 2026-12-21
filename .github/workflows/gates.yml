@@ -1,6 +1,6 @@
-# The build gates on every pull request (V8, ADR 0010). NOT RUN in the course's build
-# environment (no CI runner there): treat this file as untested. It runs the same
-# command a developer runs locally: python3 -m scripts.gates.
+# The build gates on every pull request and every push to main (V8, ADR 0010). It runs
+# on GitHub's machines and has passed since commit d0d3bbc. It runs the same command a
+# developer runs locally: python3 -m scripts.gates (bash scripts/verify.sh runs it too).
 name: gates
 
 on:
