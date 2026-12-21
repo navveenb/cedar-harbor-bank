@@ -7,9 +7,12 @@ started. The point-in-time restore demo needs the PostgreSQL binaries.
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -116,14 +119,38 @@ def test_mutation_testing_kills_a_real_bug_and_lets_an_equivalent_one_live(tmp_p
     assert results == {"// -> /": True, "> -> >=": False}  # killed; equivalent, survives
 
 
-def test_the_go_live_review_says_go_for_learning_and_no_go_for_production(capsys, tmp_path):
+def test_the_go_live_verdict_follows_the_evidence(capsys, tmp_path):
+    """Without gate results the review cannot judge performance or cost, so it says NO-GO.
+    With passing results the learning environment is a GO; with a failing one it is not."""
     items = go_live_review.review(tmp_path / "no-gates.json")
     assert not [i for i in items if i.result == go_live_review.FAIL and not i.production_only]
+    missing = [i for i in items if i.result == go_live_review.NO_EVIDENCE]
+    assert {i.area for i in missing} == {"performance", "economics"}
+    assert go_live_review.verdict(items, include_production=False)[0] == "NO-GO"
     production = [i for i in items if i.production_only]
     assert production and production[0].result == go_live_review.FAIL
     go_live_review.print_review(items)
     out = capsys.readouterr().out
-    assert "Verdict for the learning environment: GO" in out and "Verdict for production: NO-GO" in out
+    assert "Verdict for the learning environment: NO-GO" in out and "Verdict for production: NO-GO" in out
+
+    def with_gates(results: dict[str, str]) -> list:
+        path = tmp_path / "gates.json"
+        path.write_text(json.dumps({"at": time.time(), "gates": [
+            {"name": name, "result": result, "measured": "test"} for name, result in results.items()]}))
+        gates = go_live_review.gates_result(path)
+        changed = []
+        for item in items:
+            name = {"performance": "performance smoke", "economics": "cost and carbon"}.get(item.area)
+            if item.result == go_live_review.NO_EVIDENCE and name:
+                item = dataclasses.replace(item, result=go_live_review.from_gates(gates, name)[0])
+            changed.append(item)
+        return changed
+
+    passing = with_gates({"performance smoke": "PASS", "cost and carbon": "PASS"})
+    assert go_live_review.verdict(passing, include_production=False)[0] == "GO"
+    assert go_live_review.verdict(passing, include_production=True)[0] == "NO-GO"
+    slow = with_gates({"performance smoke": "FAIL", "cost and carbon": "PASS"})
+    assert go_live_review.verdict(slow, include_production=False)[0] == "NO-GO"
 
 
 def test_the_ci_workflow_runs_the_gates():

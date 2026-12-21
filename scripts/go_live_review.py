@@ -13,7 +13,11 @@ tested with a screen reader) is MANUAL: a named person must answer it, and
 the review says so instead of pretending.
 
 Areas follow the scorecard. Correctness and security are must-pass (*): one
-FAIL there is a NO-GO whatever else passes. The verdict is given twice:
+FAIL there is a NO-GO whatever else passes. A check that needs the build gates'
+measurements (performance, cost and carbon) is NO EVIDENCE when no recent gate
+results were supplied, and missing evidence is a NO-GO too: a system is never
+declared ready because the evidence that could challenge it is missing.
+The verdict is given twice:
 for the learning environment, and for production, where the controls in the
 README's security table are not built, so the answer is NO-GO by design.
 """
@@ -34,7 +38,7 @@ from scripts import ai_red_team, daily_ops, evaluate_ai, lab
 from scripts.quality import migration_safety, secrets_scan
 from scripts.quality.complexity import ROOT
 
-PASS, FAIL, MANUAL = "PASS", "FAIL", "MANUAL"
+PASS, FAIL, MANUAL, NO_EVIDENCE = "PASS", "FAIL", "MANUAL", "NO EVIDENCE"
 MUST_PASS = {"correctness", "security"}
 GATES_JSON = Path("/tmp/chb-gates/result.json")
 GATES_MAX_AGE_S = 24 * 3600
@@ -66,7 +70,8 @@ def gates_result(path: Path) -> dict[str, dict] | None:
 
 def from_gates(gates: dict | None, name: str) -> tuple[str, str]:
     if gates is None or name not in gates or gates[name]["result"] == "skipped":
-        return MANUAL, f"run: python3 -m scripts.gates --json-out {GATES_JSON}"
+        return NO_EVIDENCE, (f"no gate result: run python3 -m scripts.gates --json-out {GATES_JSON},"
+                             " then pass it with --gates-json")
     gate = gates[name]
     return (PASS if gate["result"] == "PASS" else FAIL), f"gate '{name}': {gate['measured']}"
 
@@ -82,8 +87,9 @@ def review(gates_json: Path) -> list[Item]:
     ok, summary = pytest_marker("invariant")
     add("correctness", "the seven financial invariants hold", PASS if ok else FAIL, summary)
     ok, summary = pytest_marker("not invariant", "tests/acceptance")
+    # A failure is a FAIL even when other scenarios were skipped; skips alone need a person.
     add("correctness", "send-money acceptance scenarios (people's tests)",
-        (PASS if ok else FAIL) if "skipped" not in summary else MANUAL,
+        FAIL if not ok else MANUAL if "skipped" in summary else PASS,
         f"{summary}; 2 NOT BUILT (fraud hold, ACH cut-off): the product owner accepts or blocks")
     with lab.Lab("cedar_harbor_go_live", customers=20) as rehearsal:
         daily_ops.demo_day(rehearsal.conninfo, problems=False)
@@ -170,19 +176,29 @@ def review(gates_json: Path) -> list[Item]:
     return items
 
 
+def verdict(items: list[Item], include_production: bool) -> tuple[str, dict[str, int]]:
+    """GO only when nothing fails and no measured evidence is missing."""
+    counted = [i for i in items if include_production or not i.production_only]
+    counts = {"must-pass fail(s)": sum(i.result == FAIL and i.area in MUST_PASS for i in counted),
+              "other fail(s)": sum(i.result == FAIL and i.area not in MUST_PASS for i in counted),
+              "item(s) with no evidence": sum(i.result == NO_EVIDENCE for i in counted),
+              "manual item(s) for a named person": sum(i.result == MANUAL for i in counted)}
+    blocked = counts["must-pass fail(s)"] or counts["other fail(s)"] or counts["item(s) with no evidence"]
+    return ("NO-GO" if blocked else "GO"), counts
+
+
 def print_review(items: list[Item]) -> None:
-    print(f"{'#':<4}{'area':<16}{'check':<70}{'result':<8}evidence")
+    print(f"{'#':<4}{'area':<16}{'check':<70}{'result':<12}evidence")
     for number, item in enumerate(items, start=1):
         must = " *" if item.area in MUST_PASS else ""
-        print(f"{number:<4}{item.area + must:<16}{item.check[:68]:<70}{item.result:<8}{item.evidence}")
+        print(f"{number:<4}{item.area + must:<16}{item.check[:68]:<70}{item.result:<12}{item.evidence}")
     for target, include in (("the learning environment", False), ("production", True)):
-        counted = [i for i in items if include or not i.production_only]
-        blocking = [i for i in counted if i.result == FAIL and i.area in MUST_PASS]
-        other_fails = [i for i in counted if i.result == FAIL and i.area not in MUST_PASS]
-        manual = [i for i in counted if i.result == MANUAL]
-        verdict = "NO-GO" if blocking or other_fails else "GO"
-        print(f"\nVerdict for {target}: {verdict}: {len(blocking)} must-pass fail(s),"
-              f" {len(other_fails)} other fail(s), {len(manual)} manual item(s) for a named person")
+        result, counts = verdict(items, include)
+        print(f"\nVerdict for {target}: {result}: " + ", ".join(f"{n} {k}" for k, n in counts.items()))
+    if any(i.result == NO_EVIDENCE for i in items):
+        print("\nNo recent gate results were supplied, so performance and cost cannot be judged."
+              "\nRun the gates with --json-out and pass the file with --gates-json"
+              " (bash scripts/verify.sh does both).")
     print("* must pass (correctness, security)")
 
 

@@ -24,6 +24,25 @@ of the course, so you can see exactly what changed and why.
 Switch with `git checkout v1`, `git checkout v2` and so on (and back with `git checkout main`).
 Each tag has its own README, tests and Docker Compose file for that stage.
 
+## Verify the book on your machine
+
+One command runs the nine build gates (the whole test suite and the seven financial
+invariants included), passes their results to the go-live review, and saves a report:
+
+```bash
+python3 -m pip install -r requirements.txt    # Python 3.11+; PostgreSQL 16 binaries (initdb, pg_ctl) also needed
+git checkout main
+bash scripts/verify.sh                         # about 3 minutes; report in /tmp/chb-verify/report.txt
+```
+
+It starts its own throwaway PostgreSQL primary and replica, so no environment variables
+are needed. Exit code 0: every gate passed. 2: only performance or cost and carbon
+missed budgets that were measured on the reference machine
+([docs/reference-environment.md](docs/reference-environment.md)). 1: a real failure.
+Run it from `main`: it carries fixes made after the v7 and v8 tags (portable failover
+timing tests, a go-live review that needs gate evidence, acceptance failures that a
+skip can no longer hide).
+
 ## Course toolkit
 
 The course downloads (templates, calculators, guides and capstone files) are in [`toolkit/`](toolkit/README.md), one folder per course part.

@@ -101,6 +101,7 @@ class LossResult:
     synchronous: bool
     acked: list[Ack] = field(default_factory=list)
     lost: list[Ack] = field(default_factory=list)
+    cut_at: float = 0.0         # when the link to West broke
     crash_at: float = 0.0
     first_success_after: float | None = None
     detection_s: float = 0.0
@@ -160,6 +161,7 @@ def region_loss(c: TwoRegionCluster, writers: int = 4, partition_first_s: float 
     for t in threads:
         t.start()
     time.sleep(0.5)
+    result.cut_at = time.monotonic()
     c.cut_link()                      # the network to West breaks first ...
     time.sleep(partition_first_s)
     now = time.monotonic()

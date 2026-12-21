@@ -90,19 +90,29 @@ def test_rpo_and_rto_of_a_lost_region(synchronous):
         latency = demo.measure_commit_latency(db, n=20)
         db.close()
         loss = demo.region_loss(c, writers=3, quiet=True)
-    # The price of RPO 0: every commit waits for West (15 ms each way on the simulated link).
+    # Assertions about time compare the run with itself and with the simulated link, never with
+    # this machine's speed, so they hold on a fast laptop and on a slow virtual machine alike.
+    round_trip_ms = 2 * demo.LATENCY_MS
     if synchronous:
-        assert latency["p50"] > 2 * demo.LATENCY_MS
+        # The price of RPO 0: every commit waits for West, one round trip on the simulated link.
+        assert latency["p50"] > round_trip_ms, latency
     else:
-        assert latency["p50"] < demo.LATENCY_MS
+        # Asynchronous commits never wait for the round trip. If this fails, the machine took
+        # longer than a full round trip to commit locally: see docs/reference-environment.md.
+        assert latency["p50"] < round_trip_ms, latency
     assert loss.first_success_after is not None                  # writing again, in West
-    assert 0 < loss.rto_s < 10
+    assert loss.rto_s > 0
+    # Recovery is detection plus the failover steps plus the first retry that lands in West.
+    assert loss.rto_s <= loss.detection_s + loss.failover_s + 5, (loss.rto_s, loss.detection_s,
+                                                                  loss.failover_s)
     if synchronous:
         assert loss.lost == [] and loss.rpo_s == 0
         assert loss.stalled_writes > 0
     else:
         assert len(loss.lost) > 0
-        assert 0.2 < loss.rpo_s < 1.5                            # about the 0.5 s of partition
+        # Every lost write was acknowledged by East, after the link to West broke.
+        assert all(a.region == demo.EAST and a.at >= loss.cut_at - 0.5 for a in loss.lost)
+        assert 0 < loss.rpo_s <= (loss.crash_at - loss.cut_at) + 0.5
 
 
 def test_the_500_retry_across_a_failover_debits_once():
