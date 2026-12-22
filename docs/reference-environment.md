@@ -15,6 +15,7 @@ miss their budgets while the code is unchanged.
 | Memory | 16 GB |
 | OS | Linux x86_64 |
 | Python | 3.13 |
+| Redis | 7.0 (the cache tests need `redis-server`) |
 | PostgreSQL | 16 (primary and streaming replica on the same machine) |
 | Layout | app, PostgreSQL and the load generator on one machine |
 
@@ -41,7 +42,9 @@ production controls in the README's security table are not built.
 - If a correctness or security gate fails, that is a real problem: open an issue
   with `/tmp/chb-verify/report.txt`.
 - If only performance smoke or cost and carbon fail, compare your measurements
-  with the table above. `verify.sh` exits with code 2 in that case. To hold your
+  with the table above. The same cloud machine type with a 2.10 GHz processor
+  measured 5.73 ms of CPU per successful request and missed the 4.73 ms budget,
+  so the go-live review said NO-GO there with the code unchanged. `verify.sh` exits with code 2 in that case. To hold your
   own machine to its own baseline, measure at the previous tag and record the
   result in `budgets.json` (`energy.baseline_cpu_ms_per_successful_request`), as
   its `about` line says. A budget change needs a reviewer.

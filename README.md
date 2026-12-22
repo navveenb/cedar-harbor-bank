@@ -30,15 +30,19 @@ One command runs the nine build gates (the whole test suite and the seven financ
 invariants included), passes their results to the go-live review, and saves a report:
 
 ```bash
-python3 -m pip install -r requirements.txt    # Python 3.11+; PostgreSQL 16 binaries (initdb, pg_ctl) also needed
+python3 -m pip install -r requirements.txt    # Python 3.11+; also PostgreSQL 16 binaries (initdb, pg_ctl) and redis-server
 git checkout main
 bash scripts/verify.sh                         # about 3 minutes; report in /tmp/chb-verify/report.txt
 ```
 
 It starts its own throwaway PostgreSQL primary and replica, so no environment variables
-are needed. Exit code 0: every gate passed. 2: only performance or cost and carbon
-missed budgets that were measured on the reference machine
-([docs/reference-environment.md](docs/reference-environment.md)). 1: a real failure.
+are needed. It trusts only evidence from the run itself: results from an earlier run are
+moved aside, every step's exit status is checked, and the gate results must be new and list
+all nine gates, none skipped. Exit code 0: every gate passed. 2: only performance or cost
+and carbon missed budgets that were measured on the reference machine
+([docs/reference-environment.md](docs/reference-environment.md)). 1: a real failure, or the
+run could not produce complete evidence (a crash, missing gates, or more skipped tests than
+the two NOT BUILT scenarios). 3: a prerequisite is missing.
 Run it from `main`: it carries fixes made after the v7 and v8 tags (portable failover
 timing tests, a go-live review that needs gate evidence, acceptance failures that a
 skip can no longer hide).

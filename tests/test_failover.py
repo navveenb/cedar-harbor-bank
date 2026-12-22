@@ -90,8 +90,10 @@ def test_rpo_and_rto_of_a_lost_region(synchronous):
         latency = demo.measure_commit_latency(db, n=20)
         db.close()
         loss = demo.region_loss(c, writers=3, quiet=True)
-    # Assertions about time compare the run with itself and with the simulated link, never with
-    # this machine's speed, so they hold on a fast laptop and on a slow virtual machine alike.
+    # Assertions about time compare the run with itself and with the simulated link rather than
+    # with fixed timings, so they depend far less on this machine's speed. One limit remains: an
+    # asynchronous commit must finish within one simulated round trip (30 ms), so a machine that
+    # takes longer than that to commit locally will still fail this test.
     round_trip_ms = 2 * demo.LATENCY_MS
     if synchronous:
         # The price of RPO 0: every commit waits for West, one round trip on the simulated link.
@@ -110,7 +112,9 @@ def test_rpo_and_rto_of_a_lost_region(synchronous):
         assert loss.stalled_writes > 0
     else:
         assert len(loss.lost) > 0
-        # Every lost write was acknowledged by East, after the link to West broke.
+        # Every lost write was acknowledged by East, no earlier than half a second before the link
+        # to West broke: a write acknowledged just before the cut may not have reached West yet,
+        # and the half second also absorbs thread scheduling on a busy machine.
         assert all(a.region == demo.EAST and a.at >= loss.cut_at - 0.5 for a in loss.lost)
         assert 0 < loss.rpo_s <= (loss.crash_at - loss.cut_at) + 0.5
 
